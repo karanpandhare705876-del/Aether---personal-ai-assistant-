@@ -1,14 +1,10 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
-  Cpu,
-  Sparkles,
   Mic,
   MicOff,
   Minimize2,
   Maximize2,
   X,
-  ZoomIn,
-  ZoomOut,
   Eye,
   Volume2,
   VolumeX,
@@ -26,9 +22,11 @@ import { voiceAudioController } from "../utils/voicePlayer";
 import { getActiveVoiceProfile } from "../utils/voiceProfiles";
 import {
   AerisSpatialState,
+  AppVoiceCommandType,
   applyAerisCommand,
-  parseAerisVoiceCommand,
+  classifyVoiceCommand,
 } from "../utils/aerisVoiceCommands";
+import { AetherLogo } from "./AetherLogo";
 
 interface FloatingAetherWidgetProps {
   open: boolean;
@@ -38,6 +36,7 @@ interface FloatingAetherWidgetProps {
   voiceSettings: VoiceSettingsState;
   onModeChange: (mode: CoreVisualMode) => void;
   onUpdateAerisState?: React.Dispatch<React.SetStateAction<AerisSpatialState>>;
+  onAppVoiceCommand?: (command: AppVoiceCommandType, rawText: string) => void;
   onClose: () => void;
   onOpenFullChatbot: () => void;
   onQuickAsk: (prompt: string) => Promise<string | null>;
@@ -47,12 +46,11 @@ interface FloatingAetherWidgetProps {
 
 export const FloatingAetherWidget: React.FC<FloatingAetherWidgetProps> = ({
   open,
-  mode,
   activity,
   speechAmplitude,
   voiceSettings,
-  onModeChange,
   onUpdateAerisState,
+  onAppVoiceCommand,
   onClose,
   onOpenFullChatbot,
   onQuickAsk,
@@ -63,7 +61,6 @@ export const FloatingAetherWidget: React.FC<FloatingAetherWidgetProps> = ({
   const [size, setSize] = useState({ w: 310, h: 390 });
   const [minimized, setMinimized] = useState(false);
   const [transparentBg, setTransparentBg] = useState(false);
-  const [zoom, setZoom] = useState(1);
   const [input, setInput] = useState("");
   const [replyText, setReplyText] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -137,8 +134,16 @@ export const FloatingAetherWidget: React.FC<FloatingAetherWidgetProps> = ({
   };
 
   const applyWidgetVoiceCommand = (transcript: string): boolean => {
-    const cmd = parseAerisVoiceCommand(transcript);
-    if (!cmd) return false;
+    const parsed = classifyVoiceCommand(transcript);
+    if (!parsed) return false;
+
+    if (parsed.kind === "app") {
+      onAppVoiceCommand?.(parsed.command, transcript);
+      setReplyText(`Executed command "${transcript.trim()}".`);
+      return true;
+    }
+
+    const cmd = parsed.command;
     onUpdateAerisState?.((prev) => applyAerisCommand(prev, cmd));
 
     if (cmd === "move_left") {
@@ -148,20 +153,22 @@ export const FloatingAetherWidget: React.FC<FloatingAetherWidgetProps> = ({
         ...p,
         x: Math.min(Math.max(12, window.innerWidth - size.w - 12), p.x + 110),
       }));
+    } else if (cmd === "move_up") {
+      setPos((p) => ({ ...p, y: Math.max(12, p.y - 85) }));
+    } else if (cmd === "move_down") {
+      setPos((p) => ({
+        ...p,
+        y: Math.min(Math.max(12, window.innerHeight - size.h - 12), p.y + 85),
+      }));
     } else if (cmd === "come_here") {
       setPos({
         x: Math.max(12, Math.round((window.innerWidth - size.w) / 2)),
         y: Math.max(72, Math.round((window.innerHeight - size.h) / 2)),
       });
-    } else if (cmd === "come_closer") {
-      setZoom((z) => Math.min(1.6, Number((z + 0.25).toFixed(2))));
-    } else if (cmd === "move_away") {
-      setZoom((z) => Math.max(0.65, Number((z - 0.25).toFixed(2))));
     } else if (cmd === "reset") {
       setPos({ x: 24, y: 84 });
-      setZoom(1);
     }
-    setReplyText(`AERIS: Executed command "${cmd.replace(/_/g, " ")}".`);
+    setReplyText(`Executed command "${cmd.replace(/_/g, " ")}".`);
     return true;
   };
 
@@ -233,10 +240,7 @@ export const FloatingAetherWidget: React.FC<FloatingAetherWidgetProps> = ({
       const answer = await onQuickAsk(clean);
       if (answer) {
         setReplyText(answer);
-        const profile = getActiveVoiceProfile(
-          voiceSettings,
-          mode === "hologram" ? "aira" : "atlas"
-        );
+        const profile = getActiveVoiceProfile(voiceSettings);
         setIsSpeaking(true);
         await voiceAudioController.play({
           text: answer,
@@ -263,9 +267,13 @@ export const FloatingAetherWidget: React.FC<FloatingAetherWidgetProps> = ({
         onPointerDown={(e) => startDrag("move", e)}
         className="fixed z-50 flex items-center gap-2 rounded-full border border-neutral-700 bg-black/90 px-3.5 py-2 shadow-2xl backdrop-blur-md cursor-move select-none"
       >
-        <span className="h-2.5 w-2.5 rounded-full bg-sky-400 animate-pulse" />
+        <span
+          className={`h-2.5 w-2.5 rounded-full ${
+            activity !== "idle" ? "bg-sky-400" : "bg-neutral-400"
+          }`}
+        />
         <span className="text-xs font-semibold text-white">
-          {mode === "hologram" ? "AERIS" : "AETHER"}
+          AETHER
         </span>
         <button
           type="button"
@@ -297,48 +305,13 @@ export const FloatingAetherWidget: React.FC<FloatingAetherWidgetProps> = ({
         className="flex items-center justify-between gap-2 border-b border-neutral-800 bg-black/90 px-3 py-2 cursor-move select-none"
       >
         <div className="flex items-center gap-1.5">
-          <button
-            type="button"
-            onClick={() => onModeChange("core")}
-            className={`rounded-md p-1 text-xs cursor-pointer ${
-              mode === "core" ? "bg-white text-black" : "text-neutral-400 hover:text-white"
-            }`}
-            title="AI Core (ATLAS)"
-          >
-            <Cpu className="h-3.5 w-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={() => onModeChange("hologram")}
-            className={`rounded-md p-1 text-xs cursor-pointer ${
-              mode === "hologram" ? "bg-white text-black" : "text-neutral-400 hover:text-white"
-            }`}
-            title="AERIS Hologram (AIRA)"
-          >
-            <Sparkles className="h-3.5 w-3.5" />
-          </button>
-          <span className="ml-1 text-[11px] font-semibold text-neutral-200">
-            {mode === "hologram" ? "AERIS · AIRA" : "CORE · ATLAS"}
+          <AetherLogo className="h-4 w-4" animated={activity !== "idle" && activity !== "offline"} />
+          <span className="ml-0.5 text-[11px] font-semibold text-neutral-200">
+            AETHER · {voiceSettings.activeVoice.toUpperCase()}
           </span>
         </div>
 
         <div className="flex items-center gap-0.5">
-          <button
-            type="button"
-            onClick={() => setZoom((z) => Math.max(0.65, Number((z - 0.15).toFixed(2))))}
-            title="Zoom Out"
-            className="rounded p-1 text-neutral-400 hover:text-white cursor-pointer"
-          >
-            <ZoomOut className="h-3.5 w-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={() => setZoom((z) => Math.min(1.6, Number((z + 0.15).toFixed(2))))}
-            title="Zoom In"
-            className="rounded p-1 text-neutral-400 hover:text-white cursor-pointer"
-          >
-            <ZoomIn className="h-3.5 w-3.5" />
-          </button>
           <button
             type="button"
             onClick={() => setTransparentBg((v) => !v)}
@@ -390,29 +363,16 @@ export const FloatingAetherWidget: React.FC<FloatingAetherWidgetProps> = ({
         </div>
       )}
 
-      {/* Visual Stage */}
+      {/* AETHER Plasma Core Visual */}
       <div className="relative flex flex-1 min-h-[140px] items-center justify-center overflow-hidden p-2">
-        {mode === "core" ? (
-          <img
-            src="/assets/aistudio/Screenshot_20261213-151329_71e9b18c.jpg"
-            alt="AETHER Floating Core"
-            referrerPolicy="no-referrer"
-            style={{
-              transform: `scale(${zoom * (1 + speechAmplitude * 0.14)})`,
-            }}
-            className="h-36 w-36 rounded-full object-cover transition-transform duration-150 shadow-[0_0_40px_rgba(56,189,248,0.4)]"
-          />
-        ) : (
-          <img
-            src="/assets/aistudio/file_00000000710c8210842d5ceee15dd639_b510347d.png"
-            alt="AERIS Floating Hologram"
-            referrerPolicy="no-referrer"
-            style={{
-              transform: `scale(${zoom * (1 + speechAmplitude * 0.08)})`,
-            }}
-            className="h-full max-h-44 object-contain transition-transform duration-150 drop-shadow-[0_0_20px_rgba(56,189,248,0.45)]"
-          />
-        )}
+        <div
+          style={{
+            transform: `scale(${1 + speechAmplitude * 0.16})`,
+          }}
+          className="flex h-36 w-36 items-center justify-center rounded-full border border-sky-400/40 bg-sky-950/25 transition-transform duration-150 shadow-[0_0_40px_rgba(56,189,248,0.4)]"
+        >
+          <AetherLogo className="h-28 w-28" animated={activity !== "idle" && activity !== "offline"} />
+        </div>
 
         {isSpeaking && (
           <button
@@ -461,7 +421,7 @@ export const FloatingAetherWidget: React.FC<FloatingAetherWidgetProps> = ({
             type="text"
             value={input}
             onChange={(e) => setInput(e.target.value)}
-            placeholder={`Ask ${mode === "hologram" ? "AIRA" : "ATLAS"}...`}
+            placeholder="Message AERIS..."
             className="min-w-0 flex-1 rounded-lg border border-neutral-800 bg-neutral-950 px-2.5 py-1.5 text-xs text-white placeholder:text-neutral-500 focus:border-neutral-600 focus:outline-none"
           />
           <button

@@ -1,11 +1,11 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Loader2 } from "lucide-react";
 import {
   ActivePage,
   AetherActivityState,
   AetherMemoryPreferences,
   AetherNotificationItem,
   AetherWorkflow,
+  AssistantCompanionId,
   ChatAttachment,
   ChatConversation,
   ChatFeedbackEntry,
@@ -16,14 +16,13 @@ import {
   GroundingSource,
   LibraryItem,
   ModelRouterPreference,
-  ProjectCategory,
+  ReasoningMetadata,
   TaskManagerItem,
   UserProfileState,
   VoiceSettingsState,
-  WorkspaceFile,
-  WorkspaceProject,
 } from "./types/aether";
-import { PROJECT_TEMPLATES } from "./data/projectTemplates";
+import { createMemoryEntry, syncEntriesWithNotes } from "./architecture/memoryIntelligence";
+import { performanceManager } from "./utils/performanceManager";
 import {
   AetherSafeBackupPayload,
   aetherFeedbackStore,
@@ -33,7 +32,11 @@ import {
   aetherTaskStore,
   searchPersonalKnowledgeBase,
 } from "./architecture/aetherCapabilities";
-import { loadVoiceSettings, saveVoiceSettings } from "./utils/voiceProfiles";
+import {
+  hydrateVoiceSettingsFromServer,
+  loadVoiceSettings,
+  saveVoiceSettings,
+} from "./utils/voiceProfiles";
 import {
   deleteLibraryItem as removeLibraryAsset,
   loadLibraryItems,
@@ -42,6 +45,7 @@ import {
 import {
   AerisCommandType,
   AerisSpatialState,
+  AppVoiceCommandType,
   applyAerisCommand,
   DEFAULT_AERIS_SPATIAL_STATE,
 } from "./utils/aerisVoiceCommands";
@@ -50,10 +54,8 @@ import { AetherCoreStage } from "./components/AetherCoreStage";
 import { DashboardWorkspaceLinks } from "./components/DashboardWorkspaceLinks";
 import { MainChatbot } from "./components/MainChatbot";
 import { FloatingAetherWidget } from "./components/FloatingAetherWidget";
+import { AetherLogo } from "./components/AetherLogo";
 
-const CodeStudio = lazy(() =>
-  import("./components/CodeStudio").then((m) => ({ default: m.CodeStudio }))
-);
 const VoiceSettingsView = lazy(() =>
   import("./components/VoiceSettingsView").then((m) => ({
     default: m.VoiceSettingsView,
@@ -62,8 +64,6 @@ const VoiceSettingsView = lazy(() =>
 
 const CONVS_STORAGE_KEY = "aether-conversations-v2";
 const LEGACY_CHAT_KEY = "aether-main-chat-v1";
-const PROJECTS_STORAGE_KEY = "aether-projects-v2";
-const LEGACY_WORKSPACE_KEY = "aether-workspace-files-v1";
 const CHAT_PROJECTS_STORAGE_KEY = "aether-chat-projects-v1";
 const MODE_STORAGE_KEY = "aether-core-mode-v1";
 const WORKFLOWS_STORAGE_KEY = "aether-workflows-v1";
@@ -84,30 +84,16 @@ function createEmptyConversation(
   };
 }
 
-function createDefaultProject(): WorkspaceProject {
-  const tpl = PROJECT_TEMPLATES[0];
-  return {
-    id: `proj-${Date.now()}`,
-    name: tpl.name,
-    category: tpl.category,
-    files: tpl.files.map((f) => ({ ...f })),
-    openTabs: tpl.files.slice(0, 3).map((f) => f.path),
-    activePath: tpl.files[0]?.path ?? "index.html",
-    updatedAt: Date.now(),
-  };
-}
-
 function parsePageFromHash(): ActivePage {
   const h = window.location.hash.replace(/^#/, "").toLowerCase();
   if (h === "chatbot") return "chatbot";
-  if (h === "editor") return "editor";
   if (h === "voice") return "voice";
   return "dashboard";
 }
 
 const PageLoader = () => (
-  <div className="flex h-[calc(100vh-61px)] items-center justify-center bg-black text-xs text-neutral-400">
-    <Loader2 className="mr-2 h-4 w-4 animate-spin text-white" />
+  <div className="flex h-[calc(100dvh-58px)] items-center justify-center bg-black text-xs text-neutral-400">
+    <AetherLogo className="mr-2.5 h-6 w-6" animated />
     <span>Loading workspace module...</span>
   </div>
 );
@@ -130,6 +116,9 @@ export default function App() {
   }));
   const [voiceSettings, setVoiceSettings] = useState<VoiceSettingsState>(() =>
     loadVoiceSettings()
+  );
+  const [activeCompanion, setActiveCompanion] = useState<AssistantCompanionId>(
+    () => (coreMode === "hologram" ? "aeris" : "aether")
   );
   const [floatingOpen, setFloatingOpen] = useState(false);
   const [speechAmplitude, setSpeechAmplitude] = useState(0);
@@ -227,50 +216,19 @@ export default function App() {
     () => conversations[0]?.id ?? ""
   );
 
-  // Code Studio Multi-Project State (migrating any legacy workspace files)
-  const [projects, setProjects] = useState<WorkspaceProject[]>(() => {
-    try {
-      const raw = localStorage.getItem(PROJECTS_STORAGE_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw) as WorkspaceProject[];
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
-      }
-      const legacyFilesRaw = localStorage.getItem(LEGACY_WORKSPACE_KEY);
-      if (legacyFilesRaw) {
-        const legacyFiles = JSON.parse(legacyFilesRaw) as WorkspaceFile[];
-        if (Array.isArray(legacyFiles) && legacyFiles.length > 0) {
-          return [
-            {
-              id: `proj-migrated-${Date.now()}`,
-              name: "Workspace Project",
-              category: "web",
-              files: legacyFiles,
-              openTabs: legacyFiles.slice(0, 3).map((f) => f.path),
-              activePath: legacyFiles[0]?.path ?? "index.html",
-              updatedAt: Date.now(),
-            },
-          ];
-        }
-      }
-    } catch {
-      // Ignore storage errors
-    }
-    return [createDefaultProject()];
-  });
-
-  const [activeProjectId, setActiveProjectId] = useState<string>(
-    () => projects[0]?.id ?? ""
-  );
-
   const [isChatStreaming, setIsChatStreaming] = useState(false);
   const chatAbortRef = useRef<AbortController | null>(null);
 
   const navigateTo = useCallback((page: ActivePage) => {
+    const start = performance.now();
     setActivePage(page);
     if (window.location.hash !== `#${page}`) {
       window.location.hash = `#${page}`;
     }
     window.scrollTo({ top: 0, behavior: "smooth" });
+    requestAnimationFrame(() => {
+      performanceManager.recordNavigation(performance.now() - start);
+    });
   }, []);
 
   useEffect(() => {
@@ -280,7 +238,13 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    performanceManager.recordStartup(performance.now());
     void loadLibraryItems().then(setLibraryItems);
+    void hydrateVoiceSettingsFromServer().then((serverVoice) => {
+      if (serverVoice) {
+        setVoiceSettings(serverVoice);
+      }
+    });
   }, []);
 
   useEffect(() => {
@@ -292,40 +256,35 @@ export default function App() {
   }, [coreMode]);
 
   useEffect(() => {
-    if (!userProfile.saveChatHistory) return;
-    try {
-      const cutoff =
-        userProfile.retentionDays > 0
-          ? Date.now() - userProfile.retentionDays * 86400_000
-          : 0;
-      const sanitized = conversations
-        .filter((c) => c.messages.length === 0 || c.updatedAt >= cutoff)
-        .slice(0, 35)
-        .map((c) => ({
-          ...c,
-          messages: c.messages.slice(-45).map((m) => ({
-            ...m,
-            isStreaming: false,
-            attachments: m.attachments?.map((a) => ({
-              ...a,
-              dataBase64: undefined,
-              previewUrl: undefined,
+    if (!userProfile.saveChatHistory || isChatStreaming) return;
+    const timer = setTimeout(() => {
+      try {
+        const cutoff =
+          userProfile.retentionDays > 0
+            ? Date.now() - userProfile.retentionDays * 86400_000
+            : 0;
+        const sanitized = conversations
+          .filter((c) => c.messages.length === 0 || c.updatedAt >= cutoff)
+          .slice(0, 35)
+          .map((c) => ({
+            ...c,
+            messages: c.messages.slice(-45).map((m) => ({
+              ...m,
+              isStreaming: false,
+              attachments: m.attachments?.map((a) => ({
+                ...a,
+                dataBase64: undefined,
+                previewUrl: undefined,
+              })),
             })),
-          })),
-        }));
-      localStorage.setItem(CONVS_STORAGE_KEY, JSON.stringify(sanitized));
-    } catch {
-      // Ignore quota errors
-    }
-  }, [conversations, userProfile.saveChatHistory, userProfile.retentionDays]);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem(PROJECTS_STORAGE_KEY, JSON.stringify(projects));
-    } catch {
-      // Ignore quota errors
-    }
-  }, [projects]);
+          }));
+        localStorage.setItem(CONVS_STORAGE_KEY, JSON.stringify(sanitized));
+      } catch {
+        // Ignore quota errors
+      }
+    }, 650);
+    return () => clearTimeout(timer);
+  }, [conversations, isChatStreaming, userProfile.saveChatHistory, userProfile.retentionDays]);
 
   useEffect(() => {
     try {
@@ -341,22 +300,47 @@ export default function App() {
   const handleUpdateVoiceSettings = useCallback((next: VoiceSettingsState) => {
     setVoiceSettings(next);
     saveVoiceSettings(next);
+    if (next.syncWithVisualMode) {
+      const nextComp: AssistantCompanionId =
+        next.activeVoice === "itachi" ? "aether" : "aeris";
+      setActiveCompanion(nextComp);
+      setCoreMode(nextComp === "aeris" ? "hologram" : "core");
+    }
   }, []);
 
   const handleCoreModeChange = useCallback(
     (nextMode: CoreVisualMode) => {
       setCoreMode(nextMode);
+      const nextComp: AssistantCompanionId =
+        nextMode === "hologram" ? "aeris" : "aether";
+      setActiveCompanion(nextComp);
       if (voiceSettings.syncWithVisualMode) {
-        const syncedVoice = nextMode === "hologram" ? "aira" : "atlas";
+        const syncedVoice = nextMode === "hologram" ? "mikasa" : "itachi";
         if (voiceSettings.activeVoice !== syncedVoice) {
-          handleUpdateVoiceSettings({
-            ...voiceSettings,
-            activeVoice: syncedVoice,
-          });
+          const updated = { ...voiceSettings, activeVoice: syncedVoice as VoiceSettingsState["activeVoice"] };
+          setVoiceSettings(updated);
+          saveVoiceSettings(updated);
         }
       }
     },
-    [handleUpdateVoiceSettings, voiceSettings]
+    [voiceSettings]
+  );
+
+  const handleChangeCompanion = useCallback(
+    (companion: AssistantCompanionId) => {
+      setActiveCompanion(companion);
+      const nextMode: CoreVisualMode = companion === "aeris" ? "hologram" : "core";
+      setCoreMode(nextMode);
+      if (voiceSettings.syncWithVisualMode) {
+        const syncedVoice = companion === "aeris" ? "mikasa" : "itachi";
+        if (voiceSettings.activeVoice !== syncedVoice) {
+          const updated = { ...voiceSettings, activeVoice: syncedVoice as VoiceSettingsState["activeVoice"] };
+          setVoiceSettings(updated);
+          saveVoiceSettings(updated);
+        }
+      }
+    },
+    [voiceSettings]
   );
 
   useEffect(() => {
@@ -462,14 +446,30 @@ export default function App() {
     aetherTaskStore.save([]);
   }, []);
 
-  const handleAerisVoiceCommand = useCallback((cmd: AerisCommandType) => {
-    setAerisState((prev) => applyAerisCommand(prev, cmd));
-    pushNotification(
-      "AERIS Spatial Command",
-      `Executed "${cmd.replace(/_/g, " ")}"`,
-      "voice"
-    );
-  }, [pushNotification]);
+  const handleAerisVoiceCommand = useCallback(
+    (cmd: AerisCommandType) => {
+      setAerisState((prev) => applyAerisCommand(prev, cmd));
+      pushNotification(
+        "Spatial Control",
+        `Executed "${cmd.replace(/_/g, " ")}"`,
+        "voice"
+      );
+    },
+    [pushNotification]
+  );
+
+  const handleAppVoiceCommand = useCallback(
+    (cmd: AppVoiceCommandType, _rawText?: string) => {
+      if (cmd === "hey_aether") {
+        handleChangeCompanion("aether");
+        pushNotification("Stage Focused", "AETHER CORE view is now active.", "voice");
+      } else if (cmd === "hey_aeris") {
+        handleChangeCompanion("aeris");
+        pushNotification("Stage Focused", "AERIS hologram view is now active.", "voice");
+      }
+    },
+    [handleChangeCompanion, pushNotification]
+  );
 
   const handleSaveLibraryItem = useCallback((item: LibraryItem) => {
     setLibraryItems((prev) => [item, ...prev.filter((p) => p.id !== item.id)]);
@@ -503,11 +503,6 @@ export default function App() {
       conversations.find((c) => c.id === activeConversationId) ??
       conversations[0],
     [conversations, activeConversationId]
-  );
-
-  const activeProject = useMemo(
-    () => projects.find((p) => p.id === activeProjectId) ?? projects[0],
-    [projects, activeProjectId]
   );
 
   const handleRateMessage = useCallback(
@@ -682,6 +677,47 @@ export default function App() {
       const feedbackGuidance =
         aetherFeedbackStore.buildAdaptationGuidance(feedbackEntries);
 
+      const startedPerf = performance.now();
+      let firstTokenRecorded = false;
+      let pendingContent = "";
+      let pendingThought = "";
+      let flushRafId = 0;
+
+      const patchAssistant = (fn: (m: ChatMessage) => ChatMessage) => {
+        setConversations((prev) =>
+          prev.map((c) =>
+            c.id === convId
+              ? {
+                  ...c,
+                  updatedAt: Date.now(),
+                  messages: c.messages.map((m) =>
+                    m.id === assistantId ? fn(m) : m
+                  ),
+                }
+              : c
+          )
+        );
+      };
+
+      const flushPendingDeltas = () => {
+        flushRafId = 0;
+        if (!pendingContent && !pendingThought) return;
+        const cDelta = pendingContent;
+        const tDelta = pendingThought;
+        pendingContent = "";
+        pendingThought = "";
+        patchAssistant((m) => ({
+          ...m,
+          content: cDelta ? m.content + cDelta : m.content,
+          thoughtSummary: tDelta ? (m.thoughtSummary ?? "") + tDelta : m.thoughtSummary,
+        }));
+      };
+
+      const scheduleDeltaFlush = () => {
+        if (flushRafId) return;
+        flushRafId = requestAnimationFrame(flushPendingDeltas);
+      };
+
       try {
         const resp = await fetch("/api/chat", {
           method: "POST",
@@ -694,7 +730,8 @@ export default function App() {
             forceWebSearch: Boolean(options.forceWebSearch),
             memoryContext: aetherMemoryStore.buildPromptContext(
               memoryPrefs,
-              projectForContext
+              projectForContext,
+              lastPrompt
             ),
             knowledgeContext,
             customBehavior: memoryPrefs.customBehavior,
@@ -702,8 +739,11 @@ export default function App() {
             userProfile,
             modelRouterPref,
             voiceIdentity: voiceSettings.activeVoice,
+            activeCompanion,
           }),
         });
+
+        performanceManager.recordSubmitLatency(performance.now() - startedPerf);
 
         if (!resp.ok || !resp.body) {
           throw new Error(`Chat request failed (${resp.status}).`);
@@ -712,22 +752,6 @@ export default function App() {
         const reader = resp.body.getReader();
         const decoder = new TextDecoder();
         let buffer = "";
-
-        const patchAssistant = (fn: (m: ChatMessage) => ChatMessage) => {
-          setConversations((prev) =>
-            prev.map((c) =>
-              c.id === convId
-                ? {
-                    ...c,
-                    updatedAt: Date.now(),
-                    messages: c.messages.map((m) =>
-                      m.id === assistantId ? fn(m) : m
-                    ),
-                  }
-                : c
-            )
-          );
-        };
 
         const handleEvent = (evType: string, rawData: string) => {
           if (!rawData) return;
@@ -752,16 +776,21 @@ export default function App() {
               enginesUsed: Array.isArray(payload.enginesUsed)
                 ? (payload.enginesUsed as string[])
                 : m.enginesUsed,
+              reasoningMeta:
+                payload.reasoningMeta && typeof payload.reasoningMeta === "object"
+                  ? (payload.reasoningMeta as ReasoningMetadata)
+                  : m.reasoningMeta,
             }));
           } else if (evType === "thought") {
-            const chunk = String(payload.text ?? "");
-            patchAssistant((m) => ({
-              ...m,
-              thoughtSummary: (m.thoughtSummary ?? "") + chunk,
-            }));
+            pendingThought += String(payload.text ?? "");
+            scheduleDeltaFlush();
           } else if (evType === "chunk") {
-            const chunk = String(payload.text ?? "");
-            patchAssistant((m) => ({ ...m, content: m.content + chunk }));
+            if (!firstTokenRecorded) {
+              firstTokenRecorded = true;
+              performanceManager.recordTtft(performance.now() - startedPerf);
+            }
+            pendingContent += String(payload.text ?? "");
+            scheduleDeltaFlush();
           } else if (evType === "grounding") {
             const sources = (payload.sources as GroundingSource[]) ?? [];
             const conflictNotes = Array.isArray(payload.conflictNotes)
@@ -777,12 +806,22 @@ export default function App() {
               searchQuery: String(payload.query ?? ""),
             }));
           } else if (evType === "error") {
+            if (flushRafId) {
+              cancelAnimationFrame(flushRafId);
+              flushRafId = 0;
+            }
+            flushPendingDeltas();
             const errMsg = String(
               payload.error ?? "Failed to generate response."
             );
+            const errCode =
+              typeof payload.errorCode === "string"
+                ? payload.errorCode
+                : undefined;
             patchAssistant((m) => ({
               ...m,
               error: errMsg,
+              errorCode: errCode,
               isStreaming: false,
             }));
           }
@@ -805,46 +844,38 @@ export default function App() {
             if (dataStr) handleEvent(evType, dataStr);
           }
         }
+        if (flushRafId) {
+          cancelAnimationFrame(flushRafId);
+          flushRafId = 0;
+        }
+        flushPendingDeltas();
+        performanceManager.recordTotalStream(performance.now() - startedPerf);
       } catch (err) {
+        if (flushRafId) {
+          cancelAnimationFrame(flushRafId);
+          flushRafId = 0;
+        }
+        flushPendingDeltas();
         if ((err as Error).name !== "AbortError") {
           const msg =
             err instanceof Error
               ? err.message
               : "Failed to reach AETHER backend.";
-          setConversations((prev) =>
-            prev.map((c) =>
-              c.id === convId
-                ? {
-                    ...c,
-                    messages: c.messages.map((m) =>
-                      m.id === assistantId
-                        ? { ...m, error: msg, isStreaming: false }
-                        : m
-                    ),
-                  }
-                : c
-            )
-          );
+          patchAssistant((m) => ({ ...m, error: msg, isStreaming: false }));
         }
       } finally {
-        setConversations((prev) =>
-          prev.map((c) =>
-            c.id === convId
-              ? {
-                  ...c,
-                  messages: c.messages.map((m) =>
-                    m.id === assistantId ? { ...m, isStreaming: false } : m
-                  ),
-                }
-              : c
-          )
-        );
+        if (flushRafId) {
+          cancelAnimationFrame(flushRafId);
+        }
+        flushPendingDeltas();
+        patchAssistant((m) => ({ ...m, isStreaming: false }));
         setIsChatStreaming(false);
         setActivity("idle");
         chatAbortRef.current = null;
       }
     },
     [
+      activeCompanion,
       chatProjects,
       conversations,
       feedbackEntries,
@@ -868,13 +899,20 @@ export default function App() {
       const currentConv =
         conversations.find((c) => c.id === convId) ?? activeConversation;
 
-      // Silent automatic background memory learning
+      // Silent automatic background tiered memory learning
       if (memoryPrefs.enabled && memoryPrefs.autoLearn) {
         const candidate = aetherMemoryStore.extractMemoryCandidate(text);
         if (candidate && !memoryPrefs.notes.includes(candidate)) {
+          const newEntry = createMemoryEntry(candidate, { sourceConversationId: convId });
+          const updatedEntries = syncEntriesWithNotes({
+            ...memoryPrefs,
+            notes: [candidate, ...memoryPrefs.notes].slice(0, 40),
+            entries: [newEntry, ...(memoryPrefs.entries ?? [])].slice(0, 40),
+          });
           handleUpdateMemoryPrefs({
             ...memoryPrefs,
-            notes: [candidate, ...memoryPrefs.notes].slice(0, 30),
+            notes: updatedEntries.map((e) => e.content),
+            entries: updatedEntries,
           });
         }
       }
@@ -1101,6 +1139,61 @@ export default function App() {
     [activeConversation, chatProjects, isChatStreaming, streamIntoConversation]
   );
 
+  const handleEditAndResendMessage = useCallback(
+    async (
+      userMsgId: string,
+      newText: string,
+      options: { deepThinking: boolean; webSearch: boolean }
+    ) => {
+      if (isChatStreaming || !newText.trim()) return;
+      const conv = activeConversation;
+      const targetIdx = conv.messages.findIndex((m) => m.id === userMsgId);
+      if (targetIdx < 0) return;
+
+      const projectForConv = conv.projectId
+        ? chatProjects.find((p) => p.id === conv.projectId) ?? null
+        : null;
+
+      const updatedUserMsg: ChatMessage = {
+        ...conv.messages[targetIdx],
+        content: newText.trim(),
+        createdAt: Date.now(),
+      };
+      const truncatedHistory = [...conv.messages.slice(0, targetIdx), updatedUserMsg];
+      const freshAssistantId = `${Date.now()}-edit-ai`;
+      const freshAssistant: ChatMessage = {
+        id: freshAssistantId,
+        role: "assistant",
+        content: "",
+        deepThinking: options.deepThinking,
+        webSearch: options.webSearch,
+        createdAt: Date.now(),
+        isStreaming: true,
+      };
+
+      setConversations((prev) =>
+        prev.map((c) =>
+          c.id === conv.id
+            ? {
+                ...c,
+                updatedAt: Date.now(),
+                messages: [...truncatedHistory, freshAssistant],
+              }
+            : c
+        )
+      );
+
+      await streamIntoConversation(
+        conv.id,
+        truncatedHistory,
+        freshAssistantId,
+        options,
+        projectForConv
+      );
+    },
+    [activeConversation, chatProjects, isChatStreaming, streamIntoConversation]
+  );
+
   const handleNewConversation = (projectId?: string) => {
     const fresh = createEmptyConversation("New Conversation", projectId);
     setConversations((prev) => [fresh, ...prev]);
@@ -1128,39 +1221,6 @@ export default function App() {
     setActiveConversationId(fresh.id);
   };
 
-  const handleCreateProject = (
-    name: string,
-    category: ProjectCategory,
-    files: WorkspaceFile[]
-  ) => {
-    const created: WorkspaceProject = {
-      id: `proj-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      name,
-      category,
-      files,
-      openTabs: files.slice(0, 3).map((f) => f.path),
-      activePath: files[0]?.path ?? "",
-      updatedAt: Date.now(),
-    };
-    setProjects((prev) => [created, ...prev]);
-    setActiveProjectId(created.id);
-  };
-
-  const handleDeleteProject = (id: string) => {
-    setProjects((prev) => {
-      const next = prev.filter((p) => p.id !== id);
-      if (next.length === 0) {
-        const def = createDefaultProject();
-        setActiveProjectId(def.id);
-        return [def];
-      }
-      if (id === activeProjectId) {
-        setActiveProjectId(next[0].id);
-      }
-      return next;
-    });
-  };
-
   const handleFloatingQuickAsk = useCallback(
     async (prompt: string): Promise<string | null> => {
       try {
@@ -1175,7 +1235,8 @@ export default function App() {
             customBehavior: memoryPrefs.customBehavior,
             userProfile,
             modelRouterPref,
-            voiceIdentity: coreMode === "hologram" ? "aira" : "atlas",
+            voiceIdentity: voiceSettings.activeVoice,
+            activeCompanion,
           }),
         });
         if (!resp.ok || !resp.body) return null;
@@ -1183,6 +1244,7 @@ export default function App() {
         const decoder = new TextDecoder();
         let buffer = "";
         let reply = "";
+        let errText = "";
         while (true) {
           const { done, value } = await reader.read();
           if (done) break;
@@ -1200,15 +1262,24 @@ export default function App() {
             if (dataStr && evType === "chunk") {
               const payload = JSON.parse(dataStr) as { text?: string };
               reply += payload.text ?? "";
+            } else if (dataStr && evType === "error") {
+              const payload = JSON.parse(dataStr) as { error?: string };
+              if (payload.error) errText = payload.error;
             }
           }
         }
-        return reply.trim() || null;
+        return reply.trim() || errText || null;
       } catch {
         return null;
       }
     },
-    [coreMode, memoryPrefs, modelRouterPref, userProfile]
+    [
+      activeCompanion,
+      memoryPrefs,
+      modelRouterPref,
+      userProfile,
+      voiceSettings.activeVoice,
+    ]
   );
 
   const handleRunWorkflow = useCallback(
@@ -1234,10 +1305,6 @@ export default function App() {
         setActiveConversationId(payload.conversations[0].id);
       }
       if (Array.isArray(payload.chatProjects)) setChatProjects(payload.chatProjects);
-      if (Array.isArray(payload.workspaceProjects) && payload.workspaceProjects.length > 0) {
-        setProjects(payload.workspaceProjects);
-        setActiveProjectId(payload.workspaceProjects[0].id);
-      }
       if (payload.memoryPrefs) handleUpdateMemoryPrefs(payload.memoryPrefs);
       if (payload.voiceSettings) handleUpdateVoiceSettings(payload.voiceSettings);
       if (payload.userProfile) handleUpdateUserProfile(payload.userProfile);
@@ -1273,11 +1340,11 @@ export default function App() {
             speechAmplitude={speechAmplitude}
             aerisState={aerisState}
             onUpdateAerisState={setAerisState}
+            onAppVoiceCommand={handleAppVoiceCommand}
           />
 
           <DashboardWorkspaceLinks
             onOpenChatbot={() => navigateTo("chatbot")}
-            onOpenCodeEditor={() => navigateTo("editor")}
           />
         </main>
       )}
@@ -1304,13 +1371,14 @@ export default function App() {
           modelRouterPref={modelRouterPref}
           libraryItems={libraryItems}
           chatProjects={chatProjects}
-          workspaceProjects={projects}
+          activeCompanion={activeCompanion}
           activeChatProjectId={activeChatProjectId}
           isStreaming={isChatStreaming}
           voiceSettings={voiceSettings}
           workflows={workflows}
           notifications={notifications}
           tasks={tasks}
+          onChangeCompanion={handleChangeCompanion}
           onUpdateVoiceSettings={handleUpdateVoiceSettings}
           onUpdateUserProfile={handleUpdateUserProfile}
           onUpdateModelRouterPref={handleUpdateModelRouterPref}
@@ -1321,6 +1389,7 @@ export default function App() {
           onOpenVoiceSettings={() => navigateTo("voice")}
           onSpeechAmplitude={setSpeechAmplitude}
           onAerisVoiceCommand={handleAerisVoiceCommand}
+          onAppVoiceCommand={handleAppVoiceCommand}
           onUpdateMemoryPrefs={handleUpdateMemoryPrefs}
           onSelectConversation={setActiveConversationId}
           onNewConversation={handleNewConversation}
@@ -1336,6 +1405,7 @@ export default function App() {
           }
           onGenerateInlineImage={handleGenerateInlineImage}
           onRegenerateResponse={handleRegenerateResponse}
+          onEditAndResendMessage={handleEditAndResendMessage}
           onStopStreaming={() => {
             chatAbortRef.current?.abort();
             setIsChatStreaming(false);
@@ -1397,24 +1467,6 @@ export default function App() {
         />
       )}
 
-      {activePage === "editor" && (
-        <Suspense fallback={<PageLoader />}>
-          <CodeStudio
-            projects={projects}
-            activeProjectId={activeProject.id}
-            onSelectProject={setActiveProjectId}
-            onCreateProject={handleCreateProject}
-            onDeleteProject={handleDeleteProject}
-            onUpdateActiveProject={(updater) =>
-              setProjects((prev) =>
-                prev.map((p) => (p.id === activeProject.id ? updater(p) : p))
-              )
-            }
-            onActivityChange={setActivity}
-          />
-        </Suspense>
-      )}
-
       <FloatingAetherWidget
         open={floatingOpen}
         mode={coreMode}
@@ -1423,6 +1475,7 @@ export default function App() {
         voiceSettings={voiceSettings}
         onModeChange={handleCoreModeChange}
         onUpdateAerisState={setAerisState}
+        onAppVoiceCommand={handleAppVoiceCommand}
         onClose={() => setFloatingOpen(false)}
         onOpenFullChatbot={() => {
           setFloatingOpen(false);

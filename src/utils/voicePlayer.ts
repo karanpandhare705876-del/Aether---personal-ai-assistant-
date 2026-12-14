@@ -10,7 +10,9 @@ interface PlayOptions {
   muted: boolean;
   onStatusChange?: (status: VoicePlaybackStatus) => void;
   onAmplitude?: (amp: number) => void;
+  onProgress?: (info: { ratio: number; spokenCharIndex: number; textLength: number }) => void;
   onProviderUsed?: (providerLabel: string) => void;
+  onWarning?: (warning: string) => void;
   onError?: (message: string) => void;
   onDone?: () => void;
 }
@@ -22,6 +24,7 @@ class VoiceAudioController {
   private sourceNode: MediaElementAudioSourceNode | null = null;
   private rafId: number | null = null;
   private synthFallbackRaf: number | null = null;
+  private synthProgressInterval: number | null = null;
   private synthSpeaking = false;
   private synthPaused = false;
   private currentVolume = 1;
@@ -29,6 +32,9 @@ class VoiceAudioController {
   private activeDoneCallback: (() => void) | null = null;
   private activeStatusCallback: ((s: VoicePlaybackStatus) => void) | null = null;
   private activeAmpCallback: ((a: number) => void) | null = null;
+  private activeProgressCallback:
+    | ((info: { ratio: number; spokenCharIndex: number; textLength: number }) => void)
+    | null = null;
   private playSeq = 0;
 
   private stopMeters() {
@@ -39,6 +45,10 @@ class VoiceAudioController {
     if (this.synthFallbackRaf !== null) {
       cancelAnimationFrame(this.synthFallbackRaf);
       this.synthFallbackRaf = null;
+    }
+    if (this.synthProgressInterval !== null) {
+      window.clearInterval(this.synthProgressInterval);
+      this.synthProgressInterval = null;
     }
     this.activeAmpCallback?.(0);
   }
@@ -65,6 +75,7 @@ class VoiceAudioController {
       this.audioEl.pause();
       this.audioEl.onended = null;
       this.audioEl.onerror = null;
+      this.audioEl.ontimeupdate = null;
       this.audioEl.src = "";
       this.audioEl = null;
     }
@@ -80,9 +91,17 @@ class VoiceAudioController {
     this.synthPaused = false;
     this.activeStatusCallback?.("idle");
     this.activeAmpCallback?.(0);
+    this.activeProgressCallback?.({ ratio: 0, spokenCharIndex: 0, textLength: 0 });
     const done = this.activeDoneCallback;
     this.activeDoneCallback = null;
     if (triggerDone && done) done();
+  }
+
+  public isPlaying(): boolean {
+    return (
+      this.synthSpeaking ||
+      Boolean(this.audioEl && !this.audioEl.paused && !this.audioEl.ended)
+    );
   }
 
   public pause() {
@@ -156,36 +175,71 @@ class VoiceAudioController {
     this.synthFallbackRaf = requestAnimationFrame(tick);
   }
 
-  private pickBrowserVoice(
-    lang: "en-IN" | "hi-IN" | "en-US",
-    voiceType: "Female" | "Male"
-  ): SpeechSynthesisVoice | undefined {
-    if (!("speechSynthesis" in window)) return undefined;
-    const voices = window.speechSynthesis.getVoices();
-    if (!voices.length) return undefined;
+  private async getLoadedBrowserVoices(): Promise<SpeechSynthesisVoice[]> {
+    if (!("speechSynthesis" in window)) return [];
+    const immediate = window.speechSynthesis.getVoices();
+    if (immediate.length > 0) return immediate;
+    return await new Promise<SpeechSynthesisVoice[]>((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        resolve(window.speechSynthesis.getVoices());
+      };
+      const prev = window.speechSynthesis.onvoiceschanged;
+      window.speechSynthesis.onvoiceschanged = (ev) => {
+        if (typeof prev === "function") {
+          prev.call(window.speechSynthesis, ev);
+        }
+        finish();
+      };
+      window.setTimeout(finish, 350);
+    });
+  }
 
-    const femaleHints = /(female|aira|samantha|victoria|karen|veena|heera|neerja|lekha|kalpana|google हिन्दी|zira|aria|jenny)/i;
-    const maleHints = /(male|atlas|rishi|prabhat|madhur|daniel|alex|david|guy|ryan|thomas)/i;
+  private pickBrowserVoice(
+    voices: SpeechSynthesisVoice[],
+    lang: "en-IN" | "hi-IN" | "en-US",
+    voiceType: "Female" | "Male",
+    profileName: string
+  ): { voice?: SpeechSynthesisVoice; warning?: string } {
+    if (!voices.length) {
+      return {
+        warning: `No system speech voices are installed in this browser for ${profileName} (${voiceType}). Connect OpenAI or ElevenLabs TTS for neural voice playback.`,
+      };
+    }
+
+    const femaleHints = /(female|aeris|mikasa|hinata|kore|nova|samantha|victoria|karen|veena|heera|neerja|lekha|kalpana|google हिन्दी|zira|aria|jenny|natasha|fiona|tessa|monica|amelie|kathy|susan|helen)/i;
+    const maleHints = /(male|aether|itachi|charon|onyx|rishi|prabhat|madhur|daniel|alex|david|guy|ryan|thomas|george|arthur|mark|fred|oliver|william|james|aaron)/i;
     const genderRegex = voiceType === "Female" ? femaleHints : maleHints;
 
     const exactLangGender = voices.find(
       (v) => v.lang.toLowerCase() === lang.toLowerCase() && genderRegex.test(v.name)
     );
-    if (exactLangGender) return exactLangGender;
-
-    const exactLang = voices.find((v) => v.lang.toLowerCase() === lang.toLowerCase());
-    if (exactLang) return exactLang;
+    if (exactLangGender) return { voice: exactLangGender };
 
     const prefix = lang.split("-")[0].toLowerCase();
     const prefixGender = voices.find(
       (v) => v.lang.toLowerCase().startsWith(prefix) && genderRegex.test(v.name)
     );
-    if (prefixGender) return prefixGender;
+    if (prefixGender) return { voice: prefixGender };
 
+    const anyGender = voices.find((v) => genderRegex.test(v.name));
+    if (anyGender) {
+      return {
+        voice: anyGender,
+        warning: `Using ${anyGender.name} (${voiceType}) for ${profileName} because no exact ${lang} ${voiceType} OS voice is installed.`,
+      };
+    }
+
+    const exactLang = voices.find((v) => v.lang.toLowerCase() === lang.toLowerCase());
     const prefixMatch = voices.find((v) => v.lang.toLowerCase().startsWith(prefix));
-    if (prefixMatch) return prefixMatch;
+    const fallback = exactLang ?? prefixMatch ?? voices[0];
 
-    return voices.find((v) => genderRegex.test(v.name)) ?? voices[0];
+    return {
+      voice: fallback,
+      warning: `Browser OS has no distinct ${voiceType} voice installed for ${profileName}; pitch-tuning '${fallback.name}' (${fallback.lang}) instead. Connect OpenAI or ElevenLabs TTS for true ${voiceType} neural playback.`,
+    };
   }
 
   public async play(opts: PlayOptions): Promise<void> {
@@ -209,6 +263,7 @@ class VoiceAudioController {
     this.activeDoneCallback = opts.onDone ?? null;
     this.activeStatusCallback = opts.onStatusChange ?? null;
     this.activeAmpCallback = opts.onAmplitude ?? null;
+    this.activeProgressCallback = opts.onProgress ?? null;
 
     opts.onStatusChange?.("loading");
 
@@ -244,6 +299,19 @@ class VoiceAudioController {
             audio.playbackRate = Math.max(0.65, Math.min(1.6, opts.profile.speed));
             this.audioEl = audio;
 
+            audio.ontimeupdate = () => {
+              if (seq !== this.playSeq) return;
+              const ratio =
+                audio.duration && Number.isFinite(audio.duration) && audio.duration > 0
+                  ? Math.min(1, Math.max(0, audio.currentTime / audio.duration))
+                  : 0;
+              this.activeProgressCallback?.({
+                ratio,
+                spokenCharIndex: Math.round(cleaned.length * ratio),
+                textLength: cleaned.length,
+              });
+            };
+
             try {
               const AudioContextCtor =
                 window.AudioContext ||
@@ -269,6 +337,11 @@ class VoiceAudioController {
 
             audio.onended = () => {
               if (seq !== this.playSeq) return;
+              this.activeProgressCallback?.({
+                ratio: 1,
+                spokenCharIndex: cleaned.length,
+                textLength: cleaned.length,
+              });
               this.cleanupAudioNodes();
               this.activeStatusCallback?.("idle");
               const done = this.activeDoneCallback;
@@ -279,6 +352,7 @@ class VoiceAudioController {
               if (seq !== this.playSeq) return;
               this.cleanupAudioNodes();
               this.activeStatusCallback?.("idle");
+              opts.onError?.("Audio playback stream encountered an error.");
               const done = this.activeDoneCallback;
               this.activeDoneCallback = null;
               done?.();
@@ -311,13 +385,26 @@ class VoiceAudioController {
     // Real Browser SpeechSynthesis Fallback
     if ("speechSynthesis" in window) {
       const lang = detectClientSpeechLanguage(cleaned, opts.profile.language);
-      const utter = new SpeechSynthesisUtterance(cleaned.slice(0, 1800));
+      const voices = await this.getLoadedBrowserVoices();
+      if (seq !== this.playSeq) return;
+
+      const picked = this.pickBrowserVoice(
+        voices,
+        lang,
+        opts.profile.voiceType,
+        opts.profile.name
+      );
+      if (picked.warning) {
+        opts.onWarning?.(picked.warning);
+      }
+
+      const spokenSnippet = cleaned.slice(0, 1800);
+      const utter = new SpeechSynthesisUtterance(spokenSnippet);
       utter.lang = lang;
       utter.rate = Math.max(0.65, Math.min(1.6, opts.profile.speed));
       utter.pitch = Math.max(0.6, Math.min(1.5, opts.profile.pitch));
       utter.volume = this.currentMuted ? 0 : this.currentVolume;
-      const chosenVoice = this.pickBrowserVoice(lang, opts.profile.voiceType);
-      if (chosenVoice) utter.voice = chosenVoice;
+      if (picked.voice) utter.voice = picked.voice;
 
       this.synthSpeaking = true;
       this.synthPaused = false;
@@ -325,8 +412,43 @@ class VoiceAudioController {
       opts.onStatusChange?.("playing");
       this.startSpeechSynthCadenceLoop();
 
+      let gotBoundary = false;
+      const startedAt = Date.now();
+      const estDurationMs = Math.max(
+        1800,
+        (spokenSnippet.length / 13.5 / Math.max(0.6, opts.profile.speed)) * 1000
+      );
+
+      utter.onboundary = (ev) => {
+        if (seq !== this.playSeq) return;
+        if (typeof ev.charIndex === "number" && spokenSnippet.length > 0) {
+          gotBoundary = true;
+          const ratio = Math.min(1, Math.max(0, ev.charIndex / spokenSnippet.length));
+          this.activeProgressCallback?.({
+            ratio,
+            spokenCharIndex: ev.charIndex,
+            textLength: spokenSnippet.length,
+          });
+        }
+      };
+
+      this.synthProgressInterval = window.setInterval(() => {
+        if (seq !== this.playSeq || !this.synthSpeaking || this.synthPaused || gotBoundary) return;
+        const ratio = Math.min(0.96, (Date.now() - startedAt) / estDurationMs);
+        this.activeProgressCallback?.({
+          ratio,
+          spokenCharIndex: Math.round(spokenSnippet.length * ratio),
+          textLength: spokenSnippet.length,
+        });
+      }, 220);
+
       utter.onend = () => {
         if (seq !== this.playSeq) return;
+        this.activeProgressCallback?.({
+          ratio: 1,
+          spokenCharIndex: spokenSnippet.length,
+          textLength: spokenSnippet.length,
+        });
         this.synthSpeaking = false;
         this.synthPaused = false;
         this.stopMeters();

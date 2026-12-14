@@ -1,5 +1,6 @@
 import { getAiClient, getGeminiApiKey } from "./gemini.ts";
 import { getDecryptedSecret, getIntegrationRecord, listIntegrations } from "./integrationsVault.ts";
+import { executeStructuredProviderTurn, resolveModelCandidates } from "./modelRouter.ts";
 import { performLiveWebSearch, type WebSearchResult } from "./webSearch.ts";
 
 export type ProviderMode =
@@ -24,6 +25,7 @@ export interface ProviderStatus {
     groq: boolean;
     mistral: boolean;
     deepseek: boolean;
+    ollama: boolean;
     opensource_llm: boolean;
   };
   capabilities: {
@@ -33,7 +35,6 @@ export interface ProviderStatus {
     vision: boolean;
     tts: boolean;
     imageGeneration: boolean;
-    codingAgent: boolean;
   };
 }
 
@@ -60,6 +61,7 @@ export function getProviderHealth(): ProviderStatus {
     groq: isReady("groq"),
     mistral: isReady("mistral"),
     deepseek: isReady("deepseek"),
+    ollama: isReady("ollama"),
     opensource_llm: isReady("opensource_llm"),
   };
 
@@ -99,7 +101,6 @@ export function getProviderHealth(): ProviderStatus {
           configuredProviders.anthropic,
         tts: true,
         imageGeneration: configuredProviders.gemini || configuredProviders.openai,
-        codingAgent: true,
       },
     };
   }
@@ -117,7 +118,6 @@ export function getProviderHealth(): ProviderStatus {
       vision: false,
       tts: false,
       imageGeneration: false,
-      codingAgent: true,
     },
   };
 }
@@ -128,7 +128,7 @@ export function formatFriendlyAiError(err: unknown): {
   isQuotaOrAuth: boolean;
 } {
   const raw = err instanceof Error ? err.message : String(err);
-  if (/429|RESOURCE_EXHAUSTED|quota/i.test(raw)) {
+  if (/429|RESOURCE_EXHAUSTED|rate limit|quota/i.test(raw)) {
     return {
       status: 429,
       friendlyMessage:
@@ -179,27 +179,34 @@ export async function runLiveSearchWithSynthesis(query: string): Promise<{
     };
   }
 
+  const contextLines = live.results
+    .map(
+      (r, i) =>
+        `[${i + 1}] ${r.title} (${r.source})\nURL: ${r.url}\nSnippet: ${r.snippet}`
+    )
+    .join("\n\n");
+
+  const prompt = [
+    `User Query: "${live.query}"`,
+    "",
+    "Retrieved Internet Results:",
+    contextLines,
+    live.conflictNotes.length > 0 ? `\nNotes: ${live.conflictNotes.join(" ")}` : "",
+    "",
+    "You are AETHER. Synthesize verified facts clearly using the retrieved internet results above, highlight source agreement or disagreements honestly, and include clickable Markdown links to real sources only.",
+  ].join("\n");
+
+  const routing = resolveModelCandidates({
+    hasImages: false,
+    needsDeepThinking: false,
+    isCoding: false,
+    forceOffline: false,
+  });
+
   const geminiRec = getIntegrationRecord("gemini");
   if (getGeminiApiKey() && (geminiRec?.enabled ?? true)) {
     try {
       const ai = getAiClient();
-      const contextLines = live.results
-        .map(
-          (r, i) =>
-            `[${i + 1}] ${r.title} (${r.source})\nURL: ${r.url}\nSnippet: ${r.snippet}`
-        )
-        .join("\n\n");
-
-      const prompt = [
-        `User Query: "${live.query}"`,
-        "",
-        "Retrieved Internet Results:",
-        contextLines,
-        live.conflictNotes.length > 0 ? `\nNotes: ${live.conflictNotes.join(" ")}` : "",
-        "",
-        "You are AETHER. Synthesize verified facts clearly using the retrieved internet results above, highlight source agreement or disagreements honestly, and include clickable Markdown links to real sources only.",
-      ].join("\n");
-
       const resp = await ai.models.generateContent({
         model: "gemini-4-hydrogen",
         contents: prompt,
@@ -216,21 +223,38 @@ export async function runLiveSearchWithSynthesis(query: string): Promise<{
           modelLabel: "AETHER",
         };
       }
-    } catch (err) {
-      const info = formatFriendlyAiError(err);
-      return {
-        query: live.query,
-        results: live.results,
-        conflictNotes: live.conflictNotes,
-        cacheHit: live.cacheHit,
-        summary: live.results
-          .slice(0, 4)
-          .map((r) => `- **[${r.title}](${r.url})**: ${r.snippet}`)
-          .join("\n"),
-        providerMode: "online-web-fallback",
-        modelLabel: "AETHER",
-        warning: info.friendlyMessage,
-      };
+    } catch {
+      // Fall through to connected non-Gemini providers or raw snippet summary
+    }
+  }
+
+  for (const cand of routing.candidates.filter((c) => c.provider !== "gemini")) {
+    try {
+      const summary = await executeStructuredProviderTurn({
+        provider: cand.provider,
+        model: cand.model,
+        systemInstruction:
+          "You synthesize verified live search results accurately. Only cite URLs explicitly provided in the retrieved results.",
+        messages: [{ role: "user", content: prompt }],
+      });
+      if (summary) {
+        return {
+          query: live.query,
+          results: live.results,
+          conflictNotes: live.conflictNotes,
+          cacheHit: live.cacheHit,
+          summary,
+          providerMode:
+            cand.provider === "openai"
+              ? "online-openai"
+              : cand.provider === "anthropic"
+              ? "online-claude"
+              : "online-multi",
+          modelLabel: "AETHER",
+        };
+      }
+    } catch {
+      // Try next provider
     }
   }
 

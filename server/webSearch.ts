@@ -12,6 +12,9 @@ export interface WebSearchResult {
     | "Tavily"
     | "Brave"
     | "Web";
+  reliabilityScore?: number;
+  reliabilityTier?: "Primary / Reference" | "Technical / Verified" | "Community" | "General Web";
+  reliabilityReason?: string;
 }
 
 export interface LiveSearchResponse {
@@ -21,6 +24,18 @@ export interface LiveSearchResponse {
   conflictNotes: string[];
   cacheHit: boolean;
   fetchedAt: number;
+}
+
+export interface ResearchReportSummary {
+  query: string;
+  fetchedAt: number;
+  totalSources: number;
+  averageReliability: number;
+  verifiedFindings: Array<{ claim: string; sourceTitle: string; url: string; reliabilityScore: number }>;
+  conflicts: string[];
+  knowledgeGaps: string[];
+  sources: WebSearchResult[];
+  errors: string[];
 }
 
 interface CacheEntry {
@@ -266,21 +281,152 @@ async function searchConnectedBrave(query: string, signal?: AbortSignal): Promis
     }));
 }
 
-function detectSourceConflicts(results: WebSearchResult[]): string[] {
+export function scoreSourceReliability(
+  url: string,
+  source: WebSearchResult["source"]
+): {
+  score: number;
+  tier: NonNullable<WebSearchResult["reliabilityTier"]>;
+  reason: string;
+} {
+  let hostname = "";
+  try {
+    hostname = new URL(url).hostname.toLowerCase();
+  } catch {
+    hostname = "";
+  }
+
+  if (/\.(edu|gov|ac\.[a-z]{2})$/.test(hostname) || /(arxiv\.org|nature\.com|ieee\.org|acm\.org|nih\.gov|w3\.org|rfc-editor\.org)/.test(hostname)) {
+    return {
+      score: 94,
+      tier: "Primary / Reference",
+      reason: "Academic, standards, or official institutional domain",
+    };
+  }
+  if (
+    source === "Wikipedia" ||
+    /(wikipedia\.org|developer\.mozilla\.org|nodejs\.org|typescriptlang\.org|react\.dev|docs\.python\.org)/.test(
+      hostname
+    )
+  ) {
+    return {
+      score: 88,
+      tier: "Primary / Reference",
+      reason: "Official documentation or peer-reviewed reference source",
+    };
+  }
+  if (source === "GitHub" || source === "Stack Overflow" || /(github\.com|stackoverflow\.com)/.test(hostname)) {
+    return {
+      score: 80,
+      tier: "Technical / Verified",
+      reason: "Engineering repository or technical Q&A source",
+    };
+  }
+  if (source === "Tavily" || source === "Brave") {
+    return {
+      score: 76,
+      tier: "Technical / Verified",
+      reason: "Indexed live web search engine snippet",
+    };
+  }
+  if (source === "Hacker News") {
+    return {
+      score: 68,
+      tier: "Community",
+      reason: "Community discussion thread; cross-check linked primary sources",
+    };
+  }
+  return {
+    score: 62,
+    tier: "General Web",
+    reason: "General web source; verify claims directly at URL",
+  };
+}
+
+export function detectSourceConflicts(results: WebSearchResult[]): string[] {
   const notes: string[] = [];
   const yearMentions = new Map<string, number>();
+  let positiveSignals = 0;
+  let negativeSignals = 0;
+
   for (const r of results) {
-    const years = r.snippet.match(/\b(202[0-9])\b/g) ?? [];
+    const years = r.snippet.match(/\b(201[89]|202[0-9])\b/g) ?? [];
     for (const y of years) {
       yearMentions.set(y, (yearMentions.get(y) ?? 0) + 1);
     }
+    const lower = `${r.title} ${r.snippet}`.toLowerCase();
+    if (/\b(deprecated|discontinued|failed|vulnerable|warning|broken|outdated)\b/.test(lower)) {
+      negativeSignals++;
+    }
+    if (/\b(recommended|stable|official|verified|production|standard)\b/.test(lower)) {
+      positiveSignals++;
+    }
   }
+
   if (yearMentions.size >= 3) {
     notes.push(
       `Sources reference multiple timelines (${[...yearMentions.keys()].sort().join(", ")}); verify dates on cited links.`
     );
   }
+  if (positiveSignals > 0 && negativeSignals > 0) {
+    notes.push(
+      "Sources contain mixed recommendations and deprecation/warning signals; check version compatibility before acting."
+    );
+  }
   return notes;
+}
+
+export function buildStructuredResearchReport(response: LiveSearchResponse): ResearchReportSummary {
+  const scored = response.results
+    .map((item) => {
+      if (item.reliabilityScore !== undefined && item.reliabilityTier) {
+        return item;
+      }
+      const rel = scoreSourceReliability(item.url, item.source);
+      return {
+        ...item,
+        reliabilityScore: rel.score,
+        reliabilityTier: rel.tier,
+        reliabilityReason: rel.reason,
+      };
+    })
+    .sort((a, b) => (b.reliabilityScore ?? 0) - (a.reliabilityScore ?? 0));
+
+  const avg =
+    scored.length > 0
+      ? Math.round(
+          scored.reduce((acc, s) => acc + (s.reliabilityScore ?? 60), 0) / scored.length
+        )
+      : 0;
+
+  const gaps: string[] = [];
+  if (scored.length === 0) {
+    gaps.push("No external search results were returned; offline or provider-unreachable state.");
+  } else {
+    if (!scored.some((s) => (s.reliabilityScore ?? 0) >= 85)) {
+      gaps.push("No primary/official documentation domain appeared in top results; verify against official docs.");
+    }
+    if (scored.length < 3) {
+      gaps.push("Limited number of independent sources found for cross-verification.");
+    }
+  }
+
+  return {
+    query: response.query,
+    fetchedAt: response.fetchedAt,
+    totalSources: scored.length,
+    averageReliability: avg,
+    verifiedFindings: scored.slice(0, 6).map((s) => ({
+      claim: s.snippet || s.title,
+      sourceTitle: s.title,
+      url: s.url,
+      reliabilityScore: s.reliabilityScore ?? 60,
+    })),
+    conflicts: response.conflictNotes,
+    knowledgeGaps: gaps,
+    sources: scored,
+    errors: response.errors,
+  };
 }
 
 export async function performLiveWebSearch(
@@ -329,7 +475,13 @@ export async function performLiveWebSearch(
       for (const item of outcome.value) {
         if (!seenUrls.has(item.url) && /^https?:\/\//i.test(item.url)) {
           seenUrls.add(item.url);
-          combined.push(item);
+          const rel = scoreSourceReliability(item.url, item.source);
+          combined.push({
+            ...item,
+            reliabilityScore: rel.score,
+            reliabilityTier: rel.tier,
+            reliabilityReason: rel.reason,
+          });
         }
       }
     } else {
@@ -341,7 +493,9 @@ export async function performLiveWebSearch(
     }
   }
 
-  const limited = combined.slice(0, 10);
+  const limited = combined
+    .sort((a, b) => (b.reliabilityScore ?? 0) - (a.reliabilityScore ?? 0))
+    .slice(0, 10);
   const conflictNotes = detectSourceConflicts(limited);
   const response: Omit<LiveSearchResponse, "cacheHit"> = {
     query,

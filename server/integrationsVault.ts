@@ -1,5 +1,7 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
 import net from "node:net";
+import path from "node:path";
 import { getAiClient, getGeminiApiKey } from "./gemini.ts";
 
 export type IntegrationProviderId =
@@ -10,6 +12,7 @@ export type IntegrationProviderId =
   | "groq"
   | "mistral"
   | "deepseek"
+  | "ollama"
   | "opensource_llm"
   | "elevenlabs"
   | "binance"
@@ -97,12 +100,32 @@ interface SecretBundle {
   apiSecret?: string;
 }
 
+const DATA_DIR = path.resolve(process.cwd(), ".aether-data");
+const VAULT_KEY_FILE = path.join(DATA_DIR, ".vault-key");
+const VAULT_STORE_FILE = path.join(DATA_DIR, "integrations-vault.json");
+
 const VAULT_KEY = (() => {
   const envSecret = process.env.AETHER_VAULT_SECRET?.trim();
   if (envSecret && envSecret.length >= 16) {
     return crypto.createHash("sha256").update(envSecret).digest();
   }
-  return crypto.randomBytes(32);
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    if (fs.existsSync(VAULT_KEY_FILE)) {
+      const hex = fs.readFileSync(VAULT_KEY_FILE, "utf8").trim();
+      if (/^[0-9a-f]{64}$/i.test(hex)) {
+        return Buffer.from(hex, "hex");
+      }
+    }
+    const generated = crypto.randomBytes(32);
+    fs.writeFileSync(VAULT_KEY_FILE, generated.toString("hex"), {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+    return generated;
+  } catch {
+    return crypto.randomBytes(32);
+  }
 })();
 
 const pluginLogs: PluginLogEntry[] = [];
@@ -221,6 +244,22 @@ export function validateExternalEndpointUrl(rawUrl: string): URL {
   return parsed;
 }
 
+export function validateOllamaEndpointUrl(rawUrl: string): URL {
+  const parsed = new URL(rawUrl.trim());
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error("Ollama endpoint must use http:// or https://.");
+  }
+  const host = parsed.hostname.toLowerCase();
+  const isLoopback = host === "localhost" || host === "127.0.0.1" || host === "::1";
+  if (parsed.protocol === "http:" && !isLoopback) {
+    throw new Error("Plain HTTP for Ollama is only permitted on localhost or 127.0.0.1; use HTTPS for remote hosts.");
+  }
+  if (!isLoopback && isPrivateOrLoopbackHost(host)) {
+    throw new Error("Private LAN or cloud metadata hosts are blocked.");
+  }
+  return parsed;
+}
+
 const DEFAULT_RECORDS: StoredIntegrationRecord[] = [
   {
     id: "gemini",
@@ -327,6 +366,20 @@ const DEFAULT_RECORDS: StoredIntegrationRecord[] = [
     endpointUrl: "https://api.deepseek.com/v1",
     modelName: "deepseek-chat",
     availableModels: ["deepseek-chat", "deepseek-reasoner"],
+    permissions: { readData: true, generateContent: true, executeActions: false },
+    lastTestStatus: "untested",
+    usageCount: 0,
+    updatedAt: Date.now(),
+  },
+  {
+    id: "ollama",
+    name: "Ollama (Local LLM)",
+    category: "ai",
+    connected: Boolean(process.env.OLLAMA_BASE_URL?.trim()),
+    enabled: true,
+    endpointUrl: process.env.OLLAMA_BASE_URL?.trim() || "http://127.0.0.1:11434",
+    modelName: "llama3.2",
+    availableModels: ["llama3.2", "qwen2.5-coder", "deepseek-r1"],
     permissions: { readData: true, generateContent: true, executeActions: false },
     lastTestStatus: "untested",
     usageCount: 0,
@@ -499,27 +552,93 @@ const ENV_KEY_LOOKUP: Partial<Record<IntegrationProviderId, () => string | undef
   groq: () => process.env.GROQ_API_KEY?.trim() || undefined,
   mistral: () => process.env.MISTRAL_API_KEY?.trim() || undefined,
   deepseek: () => process.env.DEEPSEEK_API_KEY?.trim() || undefined,
+  ollama: () => process.env.OLLAMA_BASE_URL?.trim() || undefined,
   elevenlabs: () => process.env.ELEVENLABS_API_KEY?.trim() || undefined,
   tavily_search: () => process.env.TAVILY_API_KEY?.trim() || undefined,
   brave_search: () => process.env.BRAVE_SEARCH_API_KEY?.trim() || undefined,
 };
+
+function saveVaultToDisk(): void {
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    const records = [...vaultMap.values()].map((rec) =>
+      rec.id === "gemini"
+        ? { ...rec, encryptedSecret: undefined, maskedKey: undefined }
+        : rec
+    );
+    fs.writeFileSync(VAULT_STORE_FILE, JSON.stringify({ records }, null, 2), {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+  } catch {
+    // Non-fatal if filesystem is temporarily read-only
+  }
+}
+
+(function loadVaultFromDisk(): void {
+  try {
+    if (!fs.existsSync(VAULT_STORE_FILE)) return;
+    const raw = fs.readFileSync(VAULT_STORE_FILE, "utf8");
+    const parsed = JSON.parse(raw) as { records?: StoredIntegrationRecord[] };
+    if (!Array.isArray(parsed.records)) return;
+    for (const saved of parsed.records) {
+      const def = vaultMap.get(saved.id);
+      if (!def) continue;
+      if (saved.id === "gemini") {
+        vaultMap.set("gemini", {
+          ...def,
+          enabled: typeof saved.enabled === "boolean" ? saved.enabled : def.enabled,
+          modelName: saved.modelName || def.modelName,
+          permissions: { ...def.permissions, ...(saved.permissions ?? {}) },
+          usageCount: typeof saved.usageCount === "number" ? saved.usageCount : 0,
+        });
+        continue;
+      }
+      const canDecrypt = saved.encryptedSecret
+        ? Boolean(decryptBundle(saved.encryptedSecret))
+        : true;
+      vaultMap.set(saved.id, {
+        ...def,
+        connected: canDecrypt ? Boolean(saved.connected) : false,
+        enabled: typeof saved.enabled === "boolean" ? saved.enabled : def.enabled,
+        encryptedSecret: canDecrypt ? saved.encryptedSecret : undefined,
+        maskedKey: canDecrypt ? saved.maskedKey : undefined,
+        endpointUrl: saved.endpointUrl || def.endpointUrl,
+        modelName: saved.modelName || def.modelName,
+        availableModels:
+          Array.isArray(saved.availableModels) && saved.availableModels.length > 0
+            ? saved.availableModels
+            : def.availableModels,
+        permissions: { ...def.permissions, ...(saved.permissions ?? {}) },
+        lastTestedAt: saved.lastTestedAt,
+        lastTestStatus: saved.lastTestStatus,
+        lastTestMessage: saved.lastTestMessage,
+        lastLatencyMs: saved.lastLatencyMs,
+        usageCount: typeof saved.usageCount === "number" ? saved.usageCount : 0,
+        updatedAt: saved.updatedAt || def.updatedAt,
+      });
+    }
+  } catch {
+    // Ignore malformed vault file and fall back to defaults
+  }
+})();
 
 export function listIntegrations(): PublicIntegrationView[] {
   return [...vaultMap.values()].map((rec) => {
     const envVal = ENV_KEY_LOOKUP[rec.id]?.();
     const hasEnv = Boolean(envVal);
     const managedByServer =
-      (rec.id === "gemini" && hasEnv) || (hasEnv && !rec.encryptedSecret);
+      rec.id === "gemini" || (hasEnv && !rec.encryptedSecret);
     return {
       id: rec.id,
       name: rec.name,
       category: rec.category,
       connected:
-        rec.id === "gemini" ? hasEnv || rec.connected : rec.connected || hasEnv,
+        rec.id === "gemini" ? hasEnv : rec.connected || hasEnv,
       enabled: rec.enabled,
       managedByServer,
-      maskedKey: rec.maskedKey,
-      endpointUrl: rec.endpointUrl,
+      maskedKey: rec.id === "gemini" ? undefined : rec.maskedKey,
+      endpointUrl: rec.id === "ollama" && hasEnv ? envVal : rec.endpointUrl,
       modelName: rec.modelName,
       availableModels: rec.availableModels,
       permissions: rec.permissions,
@@ -533,6 +652,10 @@ export function listIntegrations(): PublicIntegrationView[] {
 }
 
 export function getDecryptedSecret(id: IntegrationProviderId): SecretBundle | null {
+  if (id === "gemini") {
+    const gemKey = getGeminiApiKey();
+    return gemKey ? { apiKey: gemKey } : null;
+  }
   const rec = vaultMap.get(id);
   if (rec?.encryptedSecret) {
     return decryptBundle(rec.encryptedSecret);
@@ -554,6 +677,7 @@ export function incrementIntegrationUsage(id: IntegrationProviderId): void {
   rec.usageCount += 1;
   rec.updatedAt = Date.now();
   vaultMap.set(id, rec);
+  saveVaultToDisk();
 }
 
 export function connectIntegration(params: {
@@ -569,26 +693,49 @@ export function connectIntegration(params: {
     throw new Error(`Unsupported integration: ${params.id}`);
   }
 
+  if (params.id === "gemini") {
+    if (params.apiKey?.trim()) {
+      throw new Error(
+        "Google Gemini credentials are server-managed via GEMINI_API_KEY environment configuration."
+      );
+    }
+    const nextGem: StoredIntegrationRecord = {
+      ...existing,
+      connected: Boolean(getGeminiApiKey()),
+      enabled: true,
+      modelName: params.modelName?.trim() || existing.modelName,
+      permissions: {
+        ...existing.permissions,
+        ...(params.permissions ?? {}),
+      },
+      updatedAt: Date.now(),
+    };
+    vaultMap.set("gemini", nextGem);
+    saveVaultToDisk();
+    return listIntegrations().find((i) => i.id === "gemini")!;
+  }
+
   let validatedUrl = existing.endpointUrl;
   if (params.endpointUrl !== undefined && params.endpointUrl.trim()) {
-    validatedUrl = validateExternalEndpointUrl(params.endpointUrl)
-      .toString()
-      .replace(/\/+$/, "");
+    validatedUrl =
+      params.id === "ollama"
+        ? validateOllamaEndpointUrl(params.endpointUrl).toString().replace(/\/+$/, "")
+        : validateExternalEndpointUrl(params.endpointUrl).toString().replace(/\/+$/, "");
   }
 
   const cleanKey = params.apiKey?.trim() ?? "";
   const cleanSecret = params.apiSecret?.trim();
 
   if (
-    (params.id === "custom_api" || params.id === "opensource_llm") &&
+    (params.id === "custom_api" || params.id === "opensource_llm" || params.id === "ollama") &&
     !validatedUrl
   ) {
-    throw new Error(`A valid HTTPS endpoint URL is required for ${existing.name}.`);
+    throw new Error(`A valid endpoint URL is required for ${existing.name}.`);
   }
   if (
-    params.id !== "gemini" &&
     params.id !== "custom_api" &&
     params.id !== "opensource_llm" &&
+    params.id !== "ollama" &&
     !cleanKey &&
     !existing.encryptedSecret
   ) {
@@ -603,7 +750,7 @@ export function connectIntegration(params: {
 
   const nextRec: StoredIntegrationRecord = {
     ...existing,
-    connected: params.id === "gemini" ? Boolean(getGeminiApiKey() || cleanKey) : true,
+    connected: true,
     enabled: true,
     encryptedSecret: cleanKey
       ? encryptBundle({ apiKey: cleanKey, apiSecret: cleanSecret })
@@ -618,6 +765,7 @@ export function connectIntegration(params: {
   };
 
   vaultMap.set(params.id, nextRec);
+  saveVaultToDisk();
   recordPluginLog({
     providerId: params.id,
     action: "connect",
@@ -641,6 +789,7 @@ export function updateIntegrationPermissions(
     updatedAt: Date.now(),
   };
   vaultMap.set(id, next);
+  saveVaultToDisk();
   recordPluginLog({
     providerId: id,
     action: "permissions",
@@ -661,6 +810,7 @@ export function toggleIntegrationEnabled(
     enabled,
     updatedAt: Date.now(),
   });
+  saveVaultToDisk();
   recordPluginLog({
     providerId: id,
     action: enabled ? "enable" : "disable",
@@ -675,8 +825,8 @@ export function disconnectIntegration(
 ): PublicIntegrationView {
   const existing = vaultMap.get(id);
   if (!existing) throw new Error(`Unsupported integration: ${id}`);
-  if (id === "gemini" && !existing.encryptedSecret) {
-    throw new Error("Server-managed Gemini key cannot be deleted; you can disable it instead.");
+  if (id === "gemini") {
+    throw new Error("Server-managed Gemini configuration cannot be deleted; you can toggle it Off instead.");
   }
   const next: StoredIntegrationRecord = {
     ...existing,
@@ -690,6 +840,7 @@ export function disconnectIntegration(
     updatedAt: Date.now(),
   };
   vaultMap.set(id, next);
+  saveVaultToDisk();
   recordPluginLog({
     providerId: id,
     action: "disconnect",
@@ -702,7 +853,7 @@ export function disconnectIntegration(
 async function fetchTimed(
   url: string,
   init: RequestInit = {},
-  timeoutMs = 7000
+  timeoutMs = 10000
 ): Promise<Response> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -770,6 +921,38 @@ export async function discoverProviderModels(
         models: rec.availableModels ?? [],
         live: false,
         error: err instanceof Error ? err.message : "Failed to fetch Anthropic models.",
+      };
+    }
+  }
+
+  if (id === "ollama") {
+    const base = rec.endpointUrl || "http://127.0.0.1:11434";
+    try {
+      const validated = validateOllamaEndpointUrl(base);
+      const tagsUrl = `${validated.toString().replace(/\/+$/, "")}/api/tags`;
+      const resp = await fetchTimed(tagsUrl, {}, 5000);
+      if (!resp.ok) {
+        return {
+          models: rec.availableModels ?? ["llama3.2"],
+          live: false,
+          error: `Ollama daemon returned HTTP ${resp.status}.`,
+        };
+      }
+      const json = (await resp.json()) as { models?: Array<{ name?: string }> };
+      const models = (json.models ?? []).map((m) => m.name).filter((x): x is string => Boolean(x));
+      if (models.length > 0) {
+        rec.availableModels = models;
+        vaultMap.set("ollama", rec);
+      }
+      return {
+        models: models.length > 0 ? models : rec.availableModels ?? ["llama3.2"],
+        live: true,
+      };
+    } catch (err) {
+      return {
+        models: rec.availableModels ?? ["llama3.2"],
+        live: false,
+        error: err instanceof Error ? err.message : "Local Ollama daemon not reachable at configured endpoint.",
       };
     }
   }
@@ -891,6 +1074,23 @@ export async function testIntegrationConnection(
         } else {
           message = `Anthropic returned HTTP ${resp.status}. Verify API key.`;
         }
+      }
+    } else if (id === "ollama") {
+      const base = existing.endpointUrl || "http://127.0.0.1:11434";
+      const validated = validateOllamaEndpointUrl(base);
+      const tagsUrl = `${validated.toString().replace(/\/+$/, "")}/api/tags`;
+      const resp = await fetchTimed(tagsUrl, {}, 5000);
+      if (resp.ok) {
+        const json = (await resp.json()) as { models?: Array<{ name?: string }> };
+        const ids = (json.models ?? []).map((m) => m.name).filter((x): x is string => Boolean(x));
+        if (ids.length > 0) discoveredModels = ids;
+        status = "ok";
+        message =
+          ids.length > 0
+            ? `Connected to Ollama (${ids.length} local model(s) ready).`
+            : "Ollama daemon reachable; pull a model via `ollama pull llama3.2`.";
+      } else {
+        message = `Ollama responded HTTP ${resp.status}.`;
       }
     } else if (
       id === "openai" ||
@@ -1130,6 +1330,7 @@ export async function testIntegrationConnection(
     lastLatencyMs: latencyMs,
     updatedAt: Date.now(),
   });
+  saveVaultToDisk();
 
   recordPluginLog({
     providerId: id,

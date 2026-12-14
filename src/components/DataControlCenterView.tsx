@@ -21,7 +21,6 @@ import {
   TaskManagerItem,
   UserProfileState,
   VoiceSettingsState,
-  WorkspaceProject,
 } from "../types/aether";
 import {
   AetherSafeBackupPayload,
@@ -42,7 +41,6 @@ interface DataControlCenterViewProps {
   libraryItems: LibraryItem[];
   onDeleteLibraryItem: (id: string) => void;
   chatProjects: ChatProject[];
-  workspaceProjects: WorkspaceProject[];
   voiceSettings: VoiceSettingsState;
   tasks: TaskManagerItem[];
   onClearTasks: () => void;
@@ -63,7 +61,6 @@ export const DataControlCenterView: React.FC<DataControlCenterViewProps> = ({
   libraryItems,
   onDeleteLibraryItem,
   chatProjects,
-  workspaceProjects,
   voiceSettings,
   tasks,
   onClearTasks,
@@ -98,7 +95,6 @@ export const DataControlCenterView: React.FC<DataControlCenterViewProps> = ({
       voiceSettings,
       conversations,
       chatProjects,
-      workspaceProjects,
       userProfile,
       feedbackEntries,
       tasks,
@@ -209,7 +205,7 @@ export const DataControlCenterView: React.FC<DataControlCenterViewProps> = ({
                         displayName: e.target.value,
                       })
                     }
-                    placeholder="How AETHER should address you"
+                    placeholder="How AERIS should address you"
                     className="w-full min-h-[42px] rounded-xl border border-neutral-800 bg-black px-3 py-2 text-white focus:border-neutral-600 focus:outline-none"
                   />
                 </div>

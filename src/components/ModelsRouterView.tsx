@@ -34,17 +34,19 @@ const AI_PROVIDER_IDS: AiChatProviderId[] = [
   "groq",
   "mistral",
   "deepseek",
+  "ollama",
   "opensource_llm",
 ];
 
 const AI_PROVIDER_DESCRIPTIONS: Record<AiChatProviderId | "custom_api", string> = {
-  gemini: "Google Gemini models (supports server-managed key or custom key, deep thinking & vision).",
+  gemini: "Google Gemini models (configured server-side via GEMINI_API_KEY env, supporting deep thinking, audio, PDF & vision).",
   openai: "OpenAI GPT-4o / o-series models for chat, vision, and reasoning.",
-  anthropic: "Anthropic Claude models for coding, long-context analysis, and synthesis.",
+  anthropic: "Anthropic Claude models for reasoning, PDF analysis, and long-context synthesis.",
   openrouter: "Unified OpenRouter gateway to dozens of commercial and open-weight models.",
   groq: "Ultra-low latency LPU inference for Llama, Mixtral, and Qwen open models.",
-  mistral: "Mistral AI flagship & coding models (Codestral / Mistral Large).",
-  deepseek: "DeepSeek Chat & Reasoner APIs for coding and logical analysis.",
+  mistral: "Mistral AI flagship models (Mistral Large / Mistral Small).",
+  deepseek: "DeepSeek Chat & Reasoner APIs for deep thinking and logical analysis.",
+  ollama: "Local Ollama daemon (http://127.0.0.1:11434) for offline privacy-preserving LLMs and coding models.",
   opensource_llm: "Any OpenAI-compatible self-hosted or open-weight HTTPS API endpoint.",
   custom_api: "Custom external HTTPS REST endpoint with Bearer token authentication.",
 };
@@ -55,6 +57,7 @@ const DEFAULT_ENDPOINTS: Partial<Record<AiChatProviderId, string>> = {
   groq: "https://api.groq.com/openai/v1",
   mistral: "https://api.mistral.ai/v1",
   deepseek: "https://api.deepseek.com/v1",
+  ollama: "http://127.0.0.1:11434",
 };
 
 export const ModelsRouterView: React.FC<ModelsRouterViewProps> = ({
@@ -74,6 +77,19 @@ export const ModelsRouterView: React.FC<ModelsRouterViewProps> = ({
   const [fetchingModelsId, setFetchingModelsId] = useState<IntegrationProviderId | null>(null);
   const [liveModelsMap, setLiveModelsMap] = useState<Record<string, string[]>>({});
   const [feedback, setFeedback] = useState<{ type: "ok" | "error"; text: string } | null>(null);
+  const [comparePrompt, setComparePrompt] = useState("");
+  const [compareRunning, setCompareRunning] = useState(false);
+  const [compareResults, setCompareResults] = useState<
+    Array<{
+      provider: AiChatProviderId;
+      providerName: string;
+      model: string;
+      ok: boolean;
+      latencyMs: number;
+      output?: string;
+      error?: string;
+    }>
+  >([]);
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -288,6 +304,38 @@ export const ModelsRouterView: React.FC<ModelsRouterViewProps> = ({
     await loadData();
   };
 
+  const handleRunComparison = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!comparePrompt.trim()) return;
+    setCompareRunning(true);
+    setFeedback(null);
+    try {
+      const resp = await fetch("/api/models/compare", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          prompt: comparePrompt.trim(),
+          providers: connectedChatModels.map((c) => c.provider),
+        }),
+      });
+      const data = (await resp.json()) as {
+        results?: typeof compareResults;
+        error?: string;
+      };
+      if (!resp.ok || !data.results) {
+        throw new Error(data.error || "Comparison failed.");
+      }
+      setCompareResults(data.results);
+    } catch (err) {
+      setFeedback({
+        type: "error",
+        text: err instanceof Error ? err.message : "Model comparison failed.",
+      });
+    } finally {
+      setCompareRunning(false);
+    }
+  };
+
   return (
     <div className="flex flex-1 flex-col overflow-y-auto bg-black p-4 sm:p-8 text-neutral-100">
       <div className="mx-auto w-full max-w-5xl space-y-6">
@@ -297,7 +345,7 @@ export const ModelsRouterView: React.FC<ModelsRouterViewProps> = ({
               AI Models & Smart Router
             </h1>
             <p className="mt-1 text-xs sm:text-sm text-neutral-400">
-              Connect Gemini, OpenAI, Claude, OpenRouter, Groq, Mistral, DeepSeek, or custom HTTPS endpoints. Keys stay encrypted on the server.
+              Connect Gemini, OpenAI, Claude, OpenRouter, Groq, Mistral, DeepSeek, local Ollama, or custom endpoints. Keys stay encrypted on the server.
             </p>
           </div>
           <button
@@ -508,11 +556,22 @@ export const ModelsRouterView: React.FC<ModelsRouterViewProps> = ({
                             URL: {item.endpointUrl}
                           </div>
                         )}
-                        <div className="flex flex-wrap gap-3 text-neutral-500 pt-0.5">
+                        <div className="flex flex-wrap gap-3 text-neutral-500 pt-0.5 tabular-nums">
                           <span>Requests: {item.usageCount ?? 0}</span>
                           {item.lastLatencyMs !== undefined && (
                             <span>Latency: {item.lastLatencyMs}ms</span>
                           )}
+                          {(() => {
+                            const matrix = candidates.find((c) => c.provider === item.id);
+                            if (!matrix) return null;
+                            return (
+                              <>
+                                {matrix.contextWindow && <span>Ctx: {matrix.contextWindow}</span>}
+                                {matrix.speedTier && <span>{matrix.speedTier}</span>}
+                                {matrix.pricingNote && <span>{matrix.pricingNote}</span>}
+                              </>
+                            );
+                          })()}
                         </div>
                       </div>
                     )}
@@ -562,12 +621,15 @@ export const ModelsRouterView: React.FC<ModelsRouterViewProps> = ({
                           required={
                             item.id !== "opensource_llm" &&
                             item.id !== "custom_api" &&
+                            item.id !== "ollama" &&
                             !item.connected
                           }
                           value={apiKey}
                           onChange={(e) => setApiKey(e.target.value)}
                           placeholder={
-                            item.connected
+                            item.id === "ollama"
+                              ? "Optional bearer token (leave blank for local Ollama)"
+                              : item.connected
                               ? "Enter new API key (or leave blank to keep current)"
                               : "API Key / Bearer Token"
                           }
@@ -575,13 +637,17 @@ export const ModelsRouterView: React.FC<ModelsRouterViewProps> = ({
                         />
                       )}
 
-                      {(item.id === "opensource_llm" || item.id === "custom_api") && (
+                      {(item.id === "opensource_llm" || item.id === "custom_api" || item.id === "ollama") && (
                         <input
                           type="url"
                           required
                           value={endpointUrl}
                           onChange={(e) => setEndpointUrl(e.target.value)}
-                          placeholder="https://your-llm-endpoint.example/v1"
+                          placeholder={
+                            item.id === "ollama"
+                              ? "http://127.0.0.1:11434"
+                              : "https://your-llm-endpoint.example/v1"
+                          }
                           className="w-full min-h-[40px] rounded-xl border border-neutral-800 bg-black px-3 py-2 text-xs text-white focus:border-neutral-500 focus:outline-none"
                         />
                       )}
@@ -661,7 +727,13 @@ export const ModelsRouterView: React.FC<ModelsRouterViewProps> = ({
                           </button>
                         )}
 
-                        {!item.managedByServer && (
+                        {item.managedByServer ? (
+                          <span className="text-[11px] text-neutral-400">
+                            {item.connected
+                              ? "Server key active"
+                              : "Set GEMINI_API_KEY on server"}
+                          </span>
+                        ) : (
                           <>
                             <button
                               type="button"
@@ -694,6 +766,67 @@ export const ModelsRouterView: React.FC<ModelsRouterViewProps> = ({
             })}
           </div>
         )}
+
+        {/* Side-by-Side Live Model Comparison Runner */}
+        <section className="rounded-2xl border border-neutral-800 bg-[#0d0d0f] p-5 space-y-4">
+          <div>
+            <h2 className="font-display text-sm sm:text-base font-semibold text-white">
+              Live Model Comparison Matrix
+            </h2>
+            <p className="mt-1 text-xs text-neutral-400">
+              Benchmark connected models (Cloud &amp; Ollama) side-by-side on the same prompt and compare latency and output.
+            </p>
+          </div>
+
+          <form onSubmit={handleRunComparison} className="flex flex-wrap gap-2">
+            <input
+              type="text"
+              value={comparePrompt}
+              onChange={(e) => setComparePrompt(e.target.value)}
+              placeholder="Enter a prompt to compare across connected providers..."
+              className="flex-1 min-w-[220px] min-h-[40px] rounded-xl border border-neutral-800 bg-black px-3.5 py-2 text-xs text-white focus:border-neutral-600 focus:outline-none"
+            />
+            <button
+              type="submit"
+              disabled={compareRunning || !comparePrompt.trim() || connectedChatModels.length === 0}
+              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-white px-4 py-1.5 text-xs font-semibold text-black hover:bg-neutral-200 disabled:opacity-40 cursor-pointer"
+            >
+              {compareRunning ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Sparkles className="h-3.5 w-3.5" />
+              )}
+              <span>Compare ({connectedChatModels.length})</span>
+            </button>
+          </form>
+
+          {compareResults.length > 0 && (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
+              {compareResults.map((res) => (
+                <div
+                  key={`${res.provider}-${res.model}`}
+                  className="rounded-xl border border-neutral-800 bg-black p-3.5 space-y-2 text-xs"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-white">
+                      {res.providerName} · <span className="font-mono text-neutral-400">{res.model}</span>
+                    </span>
+                    <span className="font-mono text-[11px] text-neutral-400 tabular-nums">
+                      {res.latencyMs}ms · {res.ok ? "OK" : "ERR"}
+                    </span>
+                  </div>
+                  {res.ok ? (
+                    <p className="whitespace-pre-wrap text-neutral-300 leading-relaxed">
+                      {res.output}
+                    </p>
+                  ) : (
+                    <p className="text-rose-300">{res.error}</p>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
       </div>
     </div>
   );

@@ -24,20 +24,21 @@ interface IntegrationsViewProps {
 }
 
 const PROVIDER_DESCRIPTIONS: Record<IntegrationProviderId, string> = {
-  gemini: "Server-managed Google AI secret used automatically for core chat and reasoning.",
-  openai: "Connect OpenAI for GPT chat, DALL-E images, and OpenAI neural voice.",
-  anthropic: "Connect Anthropic Claude API for coding and long-context analysis.",
+  gemini: "Server-managed Google AI secret (GEMINI_API_KEY env) used automatically for core chat and reasoning.",
+  openai: "Connect OpenAI for GPT chat, DALL-E images, Whisper transcription, and OpenAI neural voice.",
+  anthropic: "Connect Anthropic Claude API for deep reasoning, analysis, and long-context conversation.",
   openrouter: "Unified gateway to multiple commercial and open-source AI models.",
   groq: "Ultra-fast inference endpoint for Llama, Mixtral, and open models.",
-  mistral: "Mistral AI chat and coding API endpoint.",
+  mistral: "Mistral AI chat and reasoning API endpoint.",
   deepseek: "DeepSeek Chat & Reasoner API endpoint.",
+  ollama: "Connect local Ollama runtime (http://127.0.0.1:11434) with no API key required.",
   opensource_llm: "Connect any OpenAI-compatible self-hosted or open-source LLM HTTPS URL.",
-  elevenlabs: "Connect ElevenLabs for multilingual AIRA & ATLAS neural voice synthesis.",
+  elevenlabs: "Connect ElevenLabs for multilingual AERIS (MIKASA, HINATA & ITACHI) neural voice synthesis.",
   binance: "Read-only market ticker & spot balances via HMAC-SHA256 (withdrawals never enabled).",
   coinex: "Read-only CoinEx market ticker & account status verification.",
-  github: "Connect GitHub Personal Access Token for private repository sync and workflows.",
-  gitlab: "Connect GitLab Personal Access Token for repository access.",
-  replit: "Connect Replit API token for workspace automation.",
+  github: "Connect GitHub Personal Access Token for repository lookups and read-only workflows.",
+  gitlab: "Connect GitLab Personal Access Token for repository lookups.",
+  replit: "Connect external HTTPS cloud container token for automation webhooks.",
   tavily_search: "Connect Tavily Search API for live deep web research citations.",
   brave_search: "Connect Brave Search API for fast real-time internet retrieval.",
   google_calendar: "Connect Google Calendar OAuth token (read-only by default).",
@@ -118,7 +119,7 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({
     setEditingId(item.id);
     setApiKey("");
     setApiSecret("");
-    setEndpointUrl(item.endpointUrl ?? "");
+    setEndpointUrl(item.endpointUrl ?? (item.id === "ollama" ? "http://127.0.0.1:11434" : ""));
     setModelName(item.modelName ?? "");
     setFeedback(null);
   };
@@ -628,15 +629,17 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({
                           <input
                             type="password"
                             required={
-                              item.id !== "opensource_llm" && item.id !== "custom_api"
+                              item.id !== "opensource_llm" &&
+                              item.id !== "custom_api" &&
+                              item.id !== "ollama"
                             }
                             value={apiKey}
                             onChange={(e) => setApiKey(e.target.value)}
                             placeholder={
                               item.id === "github" || item.id === "gitlab"
                                 ? "Personal Access Token"
-                                : item.id === "opensource_llm" || item.id === "custom_api"
-                                ? "API Key / Bearer Token (optional if public)"
+                                : item.id === "ollama" || item.id === "opensource_llm" || item.id === "custom_api"
+                                ? "API Key / Bearer Token (optional)"
                                 : "API Key / Bearer Token"
                             }
                             className="w-full min-h-[40px] rounded-xl border border-neutral-800 bg-black px-3 py-2 text-xs text-white focus:border-neutral-500 focus:outline-none"
@@ -654,23 +657,24 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({
 
                           {(item.id === "openai" ||
                             item.id === "elevenlabs" ||
+                            item.id === "ollama" ||
                             item.id === "opensource_llm") && (
                             <input
                               type="text"
                               value={modelName}
                               onChange={(e) => setModelName(e.target.value)}
-                              placeholder="Model ID (optional)"
+                              placeholder={item.id === "ollama" ? "Ollama model tag (e.g. llama3.2, qwen2.5-coder)" : "Model ID (optional)"}
                               className="w-full min-h-[40px] rounded-xl border border-neutral-800 bg-black px-3 py-2 text-xs text-white focus:border-neutral-500 focus:outline-none"
                             />
                           )}
 
-                          {(item.id === "custom_api" || item.id === "opensource_llm") && (
+                          {(item.id === "custom_api" || item.id === "opensource_llm" || item.id === "ollama") && (
                             <input
                               type="url"
                               required
                               value={endpointUrl}
                               onChange={(e) => setEndpointUrl(e.target.value)}
-                              placeholder="https://api.example.com/v1"
+                              placeholder={item.id === "ollama" ? "http://127.0.0.1:11434" : "https://api.example.com/v1"}
                               className="w-full min-h-[40px] rounded-xl border border-neutral-800 bg-black px-3 py-2 text-xs text-white focus:border-neutral-500 focus:outline-none"
                             />
                           )}
@@ -724,7 +728,13 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({
                             )}
                           </div>
 
-                          {!item.managedByServer && (
+                          {item.managedByServer ? (
+                            <span className="text-[11px] text-neutral-400">
+                              {item.connected
+                                ? "Managed via server environment"
+                                : "Set GEMINI_API_KEY in server environment"}
+                            </span>
+                          ) : (
                             <div className="flex items-center gap-1.5">
                               <button
                                 type="button"

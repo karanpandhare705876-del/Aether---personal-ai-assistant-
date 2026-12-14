@@ -185,3 +185,46 @@
     transition-duration: 0.01ms !important;
   }
 }
+
+/* Syntax highlighting colors for rehype-highlight inside chat markdown */
+.hljs {
+  color: #e2e8f0;
+  background: transparent;
+}
+.hljs-comment,
+.hljs-quote {
+  color: #64748b;
+  font-style: italic;
+}
+.hljs-keyword,
+.hljs-selector-tag,
+.hljs-subst {
+  color: #f472b6;
+}
+.hljs-string,
+.hljs-doctag,
+.hljs-regexp {
+  color: #86efac;
+}
+.hljs-number,
+.hljs-literal,
+.hljs-variable,
+.hljs-template-variable {
+  color: #fbbf24;
+}
+.hljs-title,
+.hljs-section,
+.hljs-selector-id {
+  color: #38bdf8;
+}
+.hljs-type,
+.hljs-class .hljs-title,
+.hljs-built_in {
+  color: #c084fc;
+}
+.hljs-attr,
+.hljs-attribute,
+.hljs-property {
+  color: #7dd3fc;
+}
+

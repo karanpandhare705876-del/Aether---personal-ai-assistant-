@@ -40,6 +40,8 @@ const PROVIDER_LABELS: Record<VoiceProviderId, string> = {
   "browser-speech": "Browser Native Speech",
 };
 
+const VOICE_ORDER: VoiceIdentityId[] = ["mikasa", "hinata", "itachi"];
+
 export const VoiceSettingsView: React.FC<VoiceSettingsViewProps> = ({
   settings,
   onUpdateSettings,
@@ -52,6 +54,7 @@ export const VoiceSettingsView: React.FC<VoiceSettingsViewProps> = ({
   const [playbackStatus, setPlaybackStatus] = useState<VoicePlaybackStatus>("idle");
   const [sampleLang, setSampleLang] = useState<"en" | "hi">("en");
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
+  const [warningNotice, setWarningNotice] = useState<string | null>(null);
   const [errorNotice, setErrorNotice] = useState<string | null>(null);
 
   useEffect(() => {
@@ -100,6 +103,7 @@ export const VoiceSettingsView: React.FC<VoiceSettingsViewProps> = ({
     }
 
     setErrorNotice(null);
+    setWarningNotice(null);
     setStatusNotice(null);
     setSamplingId(id);
 
@@ -120,6 +124,9 @@ export const VoiceSettingsView: React.FC<VoiceSettingsViewProps> = ({
       onProviderUsed: (used) => {
         setStatusNotice(`Sample played via ${used} (${meta.name} · ${meta.belongsTo}).`);
       },
+      onWarning: (warn) => {
+        setWarningNotice(warn);
+      },
       onError: (msg) => {
         setErrorNotice(msg);
       },
@@ -135,24 +142,24 @@ export const VoiceSettingsView: React.FC<VoiceSettingsViewProps> = ({
   return (
     <div className="mx-auto max-w-[1440px] px-4 py-6 sm:px-6 space-y-6">
       {/* Header & Global Voice System Controls */}
-      <section className="rounded-2xl border border-slate-800/80 bg-[#0b1120] p-5 sm:p-6 space-y-5">
+      <section className="rounded-2xl border border-neutral-800 bg-[#0b1120] p-5 sm:p-6 space-y-5">
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div>
-            <h1 className="font-display text-xl sm:text-2xl font-semibold text-slate-50">
+            <h1 className="font-display text-xl sm:text-2xl font-semibold text-white">
               Voice Settings
             </h1>
-            <p className="mt-1 text-xs sm:text-sm text-slate-400">
-              Dual-voice identity system: AIRA belongs exclusively to AERIS, and ATLAS belongs exclusively to AETHER Core.
+            <p className="mt-1 text-xs sm:text-sm text-neutral-400">
+              Select the active voice for <span className="text-sky-300 font-medium">AERIS</span> & <span className="text-sky-300 font-medium">AETHER CORE</span>: <span className="text-white font-medium">MIKASA</span> (default, Female), <span className="text-white font-medium">HINATA</span> (Female), or <span className="text-white font-medium">ITACHI</span> (Male). Saved locally & on server.
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <div className="inline-flex items-center rounded-lg border border-slate-800 bg-[#060913] p-1 text-xs">
+            <div className="inline-flex items-center rounded-lg border border-neutral-800 bg-[#060913] p-1 text-xs">
               <button
                 type="button"
                 onClick={() => setSampleLang("en")}
                 className={`rounded-md px-2.5 py-1 font-medium cursor-pointer transition-colors ${
-                  sampleLang === "en" ? "bg-sky-600 text-white" : "text-slate-400 hover:text-white"
+                  sampleLang === "en" ? "bg-sky-600 text-white" : "text-neutral-400 hover:text-white"
                 }`}
               >
                 English Sample
@@ -161,7 +168,7 @@ export const VoiceSettingsView: React.FC<VoiceSettingsViewProps> = ({
                 type="button"
                 onClick={() => setSampleLang("hi")}
                 className={`rounded-md px-2.5 py-1 font-medium cursor-pointer transition-colors ${
-                  sampleLang === "hi" ? "bg-sky-600 text-white" : "text-slate-400 hover:text-white"
+                  sampleLang === "hi" ? "bg-sky-600 text-white" : "text-neutral-400 hover:text-white"
                 }`}
               >
                 Hindi Sample
@@ -181,7 +188,7 @@ export const VoiceSettingsView: React.FC<VoiceSettingsViewProps> = ({
               className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium cursor-pointer transition-colors ${
                 settings.muted
                   ? "border-rose-500/50 bg-rose-500/15 text-rose-200"
-                  : "border-slate-700 bg-[#060913] text-slate-200 hover:border-sky-500/50"
+                  : "border-neutral-700 bg-[#060913] text-neutral-200 hover:border-sky-500/50"
               }`}
             >
               {settings.muted ? <VolumeX className="h-3.5 w-3.5" /> : <Volume2 className="h-3.5 w-3.5 text-sky-400" />}
@@ -190,10 +197,9 @@ export const VoiceSettingsView: React.FC<VoiceSettingsViewProps> = ({
           </div>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-4 border-t border-slate-800/80 pt-4">
-          {/* Voice Service Provider */}
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 border-t border-neutral-800/80 pt-4">
           <div className="space-y-1.5">
-            <label className="block text-xs font-medium text-slate-300">
+            <label className="block text-xs font-medium text-neutral-300">
               Voice Synthesis Provider
             </label>
             <select
@@ -204,7 +210,7 @@ export const VoiceSettingsView: React.FC<VoiceSettingsViewProps> = ({
                   provider: e.target.value as VoiceProviderId,
                 })
               }
-              className="w-full rounded-lg border border-slate-800 bg-[#060913] px-3 py-2 text-xs text-slate-100 focus:border-sky-500 focus:outline-none"
+              className="w-full rounded-lg border border-neutral-800 bg-[#060913] px-3 py-2 text-xs text-neutral-100 focus:border-sky-500 focus:outline-none"
             >
               {(Object.keys(PROVIDER_LABELS) as VoiceProviderId[]).map((pid) => (
                 <option key={pid} value={pid}>
@@ -214,37 +220,13 @@ export const VoiceSettingsView: React.FC<VoiceSettingsViewProps> = ({
             </select>
           </div>
 
-          {/* Auto Sync Toggle */}
-          <label className="flex items-center justify-between gap-3 rounded-xl border border-slate-800 bg-[#060913] px-3.5 py-2.5 cursor-pointer">
+          <label className="flex items-center justify-between gap-3 rounded-xl border border-neutral-800 bg-[#060913] px-3.5 py-2.5 cursor-pointer">
             <div>
-              <div className="text-xs font-medium text-slate-200">
-                Sync Voice with Visual Mode
-              </div>
-              <div className="text-[11px] text-slate-400">
-                AERIS Hologram speaks with AIRA · AI Core speaks with ATLAS
-              </div>
-            </div>
-            <input
-              type="checkbox"
-              checked={settings.syncWithVisualMode}
-              onChange={(e) =>
-                onUpdateSettings({
-                  ...settings,
-                  syncWithVisualMode: e.target.checked,
-                })
-              }
-              className="accent-sky-500 h-4 w-4 shrink-0"
-            />
-          </label>
-
-          {/* Auto Speak Replies */}
-          <label className="flex items-center justify-between gap-3 rounded-xl border border-slate-800 bg-[#060913] px-3.5 py-2.5 cursor-pointer">
-            <div>
-              <div className="text-xs font-medium text-slate-200">
+              <div className="text-xs font-medium text-neutral-200">
                 Auto-Speak New Responses
               </div>
-              <div className="text-[11px] text-slate-400">
-                Automatically play replies using the active voice identity
+              <div className="text-[11px] text-neutral-400">
+                Automatically play replies using {VOICE_IDENTITY_METADATA[settings.activeVoice].name}
               </div>
             </div>
             <input
@@ -261,7 +243,6 @@ export const VoiceSettingsView: React.FC<VoiceSettingsViewProps> = ({
           </label>
         </div>
 
-        {/* Connected Voice Provider Status Strip */}
         {providerStatuses.length > 0 && (
           <div className="flex flex-wrap items-center gap-2 pt-1 text-[11px]">
             {providerStatuses.map((st) => (
@@ -271,12 +252,12 @@ export const VoiceSettingsView: React.FC<VoiceSettingsViewProps> = ({
                 className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 ${
                   st.available
                     ? "border-emerald-500/30 bg-emerald-950/20 text-emerald-300"
-                    : "border-slate-800 bg-[#060913] text-slate-500"
+                    : "border-neutral-800 bg-[#060913] text-neutral-500"
                 }`}
               >
                 <span
                   className={`h-1.5 w-1.5 rounded-full ${
-                    st.available ? "bg-emerald-400" : "bg-slate-600"
+                    st.available ? "bg-emerald-400" : "bg-neutral-600"
                   }`}
                 />
                 <span>{st.label}</span>
@@ -300,6 +281,13 @@ export const VoiceSettingsView: React.FC<VoiceSettingsViewProps> = ({
           </div>
         )}
 
+        {warningNotice && (
+          <div className="flex items-center gap-2 rounded-xl border border-amber-500/40 bg-amber-950/25 px-3.5 py-2.5 text-xs text-amber-200">
+            <AlertCircle className="h-4 w-4 text-amber-400 shrink-0" />
+            <span>{warningNotice}</span>
+          </div>
+        )}
+
         {errorNotice && (
           <div className="flex items-center gap-2 rounded-xl border border-rose-500/40 bg-rose-950/25 px-3.5 py-2.5 text-xs text-rose-200">
             <AlertCircle className="h-4 w-4 text-rose-400 shrink-0" />
@@ -308,9 +296,9 @@ export const VoiceSettingsView: React.FC<VoiceSettingsViewProps> = ({
         )}
       </section>
 
-      {/* Dual Voice Identity Cards: AIRA & ATLAS */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        {(["aira", "atlas"] as const).map((id) => {
+      {/* Three Selectable Voice Identity Cards: MIKASA, HINATA, ITACHI */}
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
+        {VOICE_ORDER.map((id) => {
           const meta = VOICE_IDENTITY_METADATA[id];
           const profile = settings.profiles[id];
           const isSelected = settings.activeVoice === id;
@@ -321,35 +309,36 @@ export const VoiceSettingsView: React.FC<VoiceSettingsViewProps> = ({
           return (
             <section
               key={id}
-              className={`rounded-2xl border p-5 sm:p-6 space-y-5 transition-colors ${
+              className={`rounded-2xl border p-5 space-y-5 transition-colors flex flex-col justify-between ${
                 isSelected
                   ? "border-sky-500/60 bg-[#0b1326]"
-                  : "border-slate-800/80 bg-[#0b1120]"
+                  : "border-neutral-800 bg-[#0b1120]"
               }`}
             >
-              {/* Card Header */}
-              <div className="flex flex-wrap items-start justify-between gap-3">
-                <div className="flex items-start gap-3">
-                  <div
-                    className={`flex h-11 w-11 items-center justify-center rounded-xl border shrink-0 ${
-                      id === "aira"
-                        ? "border-cyan-400/40 bg-cyan-500/15 text-cyan-300"
-                        : "border-sky-500/40 bg-sky-500/15 text-sky-300"
-                    }`}
-                  >
-                    {id === "aira" ? (
-                      <Sparkles className="h-5 w-5" />
-                    ) : (
-                      <Cpu className="h-5 w-5" />
-                    )}
-                  </div>
-                  <div>
-                    <h2 className="font-display text-lg font-semibold text-slate-50">
-                      {meta.name} – {meta.belongsTo} Voice
-                    </h2>
-                    <p className="text-xs text-sky-300">
-                      Voice Name: {meta.name} · Belongs To: {meta.belongsTo} · Type: {meta.voiceType}
-                    </p>
+              <div className="space-y-4">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div className="flex items-start gap-3">
+                    <div
+                      className={`flex h-10 w-10 items-center justify-center rounded-xl border shrink-0 ${
+                        id === "itachi"
+                          ? "border-sky-500/40 bg-sky-500/15 text-sky-300"
+                          : "border-cyan-400/40 bg-cyan-500/15 text-cyan-300"
+                      }`}
+                    >
+                      {id === "itachi" ? (
+                        <Cpu className="h-5 w-5" />
+                      ) : (
+                        <Sparkles className="h-5 w-5" />
+                      )}
+                    </div>
+                    <div>
+                      <h2 className="font-display text-lg font-semibold text-white">
+                        {meta.name}
+                      </h2>
+                      <p className="text-xs text-sky-300">
+                        {meta.voiceType} · {meta.tagline}
+                      </p>
+                    </div>
                   </div>
                 </div>
 
@@ -357,7 +346,7 @@ export const VoiceSettingsView: React.FC<VoiceSettingsViewProps> = ({
                   <button
                     type="button"
                     onClick={() => handlePlaySample(id)}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-[#060913] px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-sky-500/60 hover:text-white cursor-pointer"
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-neutral-700 bg-[#060913] px-3 py-1.5 text-xs font-medium text-neutral-200 hover:border-sky-500/60 hover:text-white cursor-pointer"
                   >
                     {isLoadingThis ? (
                       <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-400" />
@@ -387,39 +376,37 @@ export const VoiceSettingsView: React.FC<VoiceSettingsViewProps> = ({
                     <span>{isSelected ? "Active Voice" : "Select Voice"}</span>
                   </button>
                 </div>
+
+                <div className="space-y-3 rounded-xl border border-neutral-800/80 bg-[#060913] p-3.5 text-xs">
+                  <div className="space-y-1">
+                    <div className="font-semibold text-neutral-200">Character</div>
+                    <ul className="space-y-1 text-neutral-400 list-disc pl-4">
+                      {meta.personality.map((item) => (
+                        <li key={item}>{item}</li>
+                      ))}
+                    </ul>
+                  </div>
+                  <div className="space-y-1">
+                    <div className="font-semibold text-neutral-200">Vocal Style</div>
+                    <ul className="space-y-1 text-neutral-400 list-disc pl-4">
+                      {meta.styleNotes.map((item) => (
+                        <li key={item}>{item}</li>
+                      ))}
+                    </ul>
+                  </div>
+                </div>
               </div>
 
-              {/* Personality & Voice Style */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 rounded-xl border border-slate-800/80 bg-[#060913] p-3.5 text-xs">
-                <div className="space-y-1.5">
-                  <div className="font-semibold text-slate-200">Personality</div>
-                  <ul className="space-y-1 text-slate-400 list-disc pl-4">
-                    {meta.personality.map((item) => (
-                      <li key={item}>{item}</li>
-                    ))}
-                  </ul>
-                </div>
-                <div className="space-y-1.5">
-                  <div className="font-semibold text-slate-200">Voice Style</div>
-                  <ul className="space-y-1 text-slate-400 list-disc pl-4">
-                    {meta.styleNotes.map((item) => (
-                      <li key={item}>{item}</li>
-                    ))}
-                  </ul>
-                </div>
-              </div>
-
-              {/* Controls: Speed, Pitch, Volume, Language, Emotion */}
-              <div className="space-y-4 border-t border-slate-800/80 pt-4">
-                <div className="flex items-center gap-2 text-xs font-semibold text-slate-300">
+              <div className="space-y-4 border-t border-neutral-800/80 pt-4">
+                <div className="flex items-center gap-2 text-xs font-semibold text-neutral-300">
                   <Sliders className="h-3.5 w-3.5 text-sky-400" />
-                  <span>{meta.name} Acoustic & Expression Controls</span>
+                  <span>{meta.name} Acoustic Controls</span>
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                  <label className="space-y-1.5 text-xs">
-                    <div className="flex justify-between text-slate-300">
-                      <span>Voice Speed</span>
+                <div className="grid grid-cols-3 gap-3">
+                  <label className="space-y-1 text-[11px]">
+                    <div className="flex justify-between text-neutral-300">
+                      <span>Speed</span>
                       <span className="font-mono text-sky-300">{profile.speed.toFixed(2)}x</span>
                     </div>
                     <input
@@ -435,8 +422,8 @@ export const VoiceSettingsView: React.FC<VoiceSettingsViewProps> = ({
                     />
                   </label>
 
-                  <label className="space-y-1.5 text-xs">
-                    <div className="flex justify-between text-slate-300">
+                  <label className="space-y-1 text-[11px]">
+                    <div className="flex justify-between text-neutral-300">
                       <span>Pitch</span>
                       <span className="font-mono text-sky-300">{profile.pitch.toFixed(2)}</span>
                     </div>
@@ -453,9 +440,9 @@ export const VoiceSettingsView: React.FC<VoiceSettingsViewProps> = ({
                     />
                   </label>
 
-                  <label className="space-y-1.5 text-xs">
-                    <div className="flex justify-between text-slate-300">
-                      <span>Volume</span>
+                  <label className="space-y-1 text-[11px]">
+                    <div className="flex justify-between text-neutral-300">
+                      <span>Vol</span>
                       <span className="font-mono text-sky-300">{Math.round(profile.volume * 100)}%</span>
                     </div>
                     <input
@@ -472,11 +459,11 @@ export const VoiceSettingsView: React.FC<VoiceSettingsViewProps> = ({
                   </label>
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                   <label className="space-y-1 text-xs">
-                    <span className="inline-flex items-center gap-1.5 text-slate-300">
-                      <Languages className="h-3.5 w-3.5 text-sky-400" />
-                      <span>Language & Auto-Detection</span>
+                    <span className="inline-flex items-center gap-1 text-neutral-300 text-[11px]">
+                      <Languages className="h-3 w-3 text-sky-400" />
+                      <span>Language</span>
                     </span>
                     <select
                       value={profile.language}
@@ -485,18 +472,18 @@ export const VoiceSettingsView: React.FC<VoiceSettingsViewProps> = ({
                           language: e.target.value as VoiceLanguage,
                         })
                       }
-                      className="w-full rounded-lg border border-slate-800 bg-[#060913] px-3 py-2 text-xs text-slate-100 focus:border-sky-500 focus:outline-none"
+                      className="w-full rounded-lg border border-neutral-800 bg-[#060913] px-2.5 py-1.5 text-xs text-neutral-100 focus:border-sky-500 focus:outline-none"
                     >
-                      <option value="auto">Automatic (English / Hindi Detection)</option>
-                      <option value="en-IN">Indian English (en-IN)</option>
-                      <option value="hi-IN">Hindi (hi-IN)</option>
-                      <option value="en-US">International English (en-US)</option>
+                      <option value="auto">Auto (EN / HI)</option>
+                      <option value="en-IN">Indian English</option>
+                      <option value="hi-IN">Hindi</option>
+                      <option value="en-US">US English</option>
                     </select>
                   </label>
 
                   <label className="space-y-1 text-xs">
-                    <span className="text-slate-300 block">
-                      Emotion & Expression
+                    <span className="text-neutral-300 text-[11px] block">
+                      Expression
                     </span>
                     <select
                       value={profile.emotion}
@@ -505,14 +492,14 @@ export const VoiceSettingsView: React.FC<VoiceSettingsViewProps> = ({
                           emotion: e.target.value as VoiceEmotion,
                         })
                       }
-                      className="w-full rounded-lg border border-slate-800 bg-[#060913] px-3 py-2 text-xs text-slate-100 focus:border-sky-500 focus:outline-none"
+                      className="w-full rounded-lg border border-neutral-800 bg-[#060913] px-2.5 py-1.5 text-xs text-neutral-100 focus:border-sky-500 focus:outline-none"
                     >
-                      <option value="adaptive">Adaptive (Matches Conversation)</option>
-                      <option value="warm">Warm & Caring</option>
-                      <option value="calm">Calm & Composed</option>
-                      <option value="confident">Confident & Strategic</option>
-                      <option value="cheerful">Friendly & Expressive</option>
-                      <option value="serious">Serious & Precise</option>
+                      <option value="adaptive">Adaptive</option>
+                      <option value="warm">Warm</option>
+                      <option value="calm">Calm</option>
+                      <option value="confident">Confident</option>
+                      <option value="cheerful">Expressive</option>
+                      <option value="serious">Serious</option>
                     </select>
                   </label>
                 </div>

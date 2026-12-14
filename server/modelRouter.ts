@@ -8,11 +8,11 @@ import {
   getDecryptedSecret,
   getIntegrationRecord,
   incrementIntegrationUsage,
-  type IntegrationProviderId,
   listIntegrations,
   recordPluginLog,
   redactSecrets,
   validateExternalEndpointUrl,
+  validateOllamaEndpointUrl,
 } from "./integrationsVault.ts";
 
 export type AiChatProviderId =
@@ -23,6 +23,7 @@ export type AiChatProviderId =
   | "groq"
   | "mistral"
   | "deepseek"
+  | "ollama"
   | "opensource_llm";
 
 export interface ChatAttachmentInput {
@@ -53,6 +54,9 @@ export interface RoutedModelCandidate {
   enabled: boolean;
   supportsVision: boolean;
   supportsThinking: boolean;
+  contextWindow?: string;
+  speedTier?: "Fast" | "Balanced" | "Deep";
+  pricingNote?: string;
 }
 
 const AI_CHAT_PROVIDERS: AiChatProviderId[] = [
@@ -63,8 +67,24 @@ const AI_CHAT_PROVIDERS: AiChatProviderId[] = [
   "groq",
   "mistral",
   "deepseek",
+  "ollama",
   "opensource_llm",
 ];
+
+const PROVIDER_META: Record<
+  AiChatProviderId,
+  { contextWindow: string; speedTier: "Fast" | "Balanced" | "Deep"; pricingNote: string }
+> = {
+  gemini: { contextWindow: "1M tokens", speedTier: "Balanced", pricingNote: "Server-managed key" },
+  openai: { contextWindow: "128K tokens", speedTier: "Balanced", pricingNote: "Cloud API key" },
+  anthropic: { contextWindow: "200K tokens", speedTier: "Deep", pricingNote: "Cloud API key" },
+  openrouter: { contextWindow: "Multi-model", speedTier: "Balanced", pricingNote: "Unified gateway" },
+  groq: { contextWindow: "128K tokens", speedTier: "Fast", pricingNote: "High-speed LPU" },
+  mistral: { contextWindow: "128K tokens", speedTier: "Balanced", pricingNote: "Cloud API key" },
+  deepseek: { contextWindow: "64K tokens", speedTier: "Deep", pricingNote: "Reasoning API" },
+  ollama: { contextWindow: "Local RAM", speedTier: "Fast", pricingNote: "Free local runtime" },
+  opensource_llm: { contextWindow: "Custom", speedTier: "Balanced", pricingNote: "Self-hosted HTTPS" },
+};
 
 export function listAvailableAiModels(): RoutedModelCandidate[] {
   const all = listIntegrations();
@@ -72,6 +92,7 @@ export function listAvailableAiModels(): RoutedModelCandidate[] {
   for (const id of AI_CHAT_PROVIDERS) {
     const item = all.find((x) => x.id === id);
     if (!item) continue;
+    const meta = PROVIDER_META[id];
     out.push({
       provider: id,
       providerName: item.name,
@@ -79,7 +100,10 @@ export function listAvailableAiModels(): RoutedModelCandidate[] {
       connected: item.connected,
       enabled: item.enabled,
       supportsVision: id === "gemini" || id === "openai" || id === "anthropic" || id === "openrouter",
-      supportsThinking: id === "gemini" || id === "deepseek" || id === "anthropic",
+      supportsThinking: id === "gemini" || id === "deepseek" || id === "anthropic" || id === "ollama",
+      contextWindow: meta.contextWindow,
+      speedTier: meta.speedTier,
+      pricingNote: meta.pricingNote,
     });
   }
   return out;
@@ -101,6 +125,8 @@ export function getDefaultModelForProvider(id: AiChatProviderId): string {
       return "mistral-large-latest";
     case "deepseek":
       return "deepseek-chat";
+    case "ollama":
+      return "llama3.2";
     case "opensource_llm":
       return "meta-llama/Llama-3.3-70B-Instruct-Turbo";
   }
@@ -127,6 +153,8 @@ export function resolveModelCandidates(params: {
     const hasSecret =
       id === "gemini"
         ? Boolean(getGeminiApiKey() || getDecryptedSecret("gemini")?.apiKey)
+        : id === "ollama"
+        ? Boolean((rec?.connected || process.env.OLLAMA_BASE_URL?.trim()) && (rec?.endpointUrl || process.env.OLLAMA_BASE_URL?.trim()))
         : id === "opensource_llm"
         ? Boolean(rec?.connected && rec?.endpointUrl)
         : Boolean(rec?.connected && getDecryptedSecret(id)?.apiKey);
@@ -209,7 +237,14 @@ function buildGeminiContents(messages: ChatMessageInput[]): Content[] {
     const parts: Part[] = [];
     if (msg.attachments && msg.attachments.length > 0) {
       for (const att of msg.attachments) {
-        if (att.dataBase64 && att.mimeType) {
+        if (
+          att.dataBase64 &&
+          att.mimeType &&
+          (att.mimeType.startsWith("image/") ||
+            att.mimeType.startsWith("audio/") ||
+            att.mimeType.startsWith("video/") ||
+            att.mimeType === "application/pdf")
+        ) {
           parts.push({
             inlineData: {
               mimeType: att.mimeType,
@@ -219,6 +254,13 @@ function buildGeminiContents(messages: ChatMessageInput[]): Content[] {
         } else if (att.textContent) {
           parts.push({
             text: `[Attached File: ${att.name}]\n\`\`\`\n${att.textContent.slice(0, 32000)}\n\`\`\``,
+          });
+        } else if (att.dataBase64 && att.mimeType) {
+          parts.push({
+            inlineData: {
+              mimeType: att.mimeType,
+              data: att.dataBase64,
+            },
           });
         }
       }
@@ -262,7 +304,9 @@ function buildOpenAiMessages(
         } else if (att.textContent) {
           fileNotes.push(`[File ${att.name}]:\n${att.textContent.slice(0, 12000)}`);
         } else {
-          fileNotes.push(`[Attached ${att.name}]`);
+          fileNotes.push(
+            `[Attached ${att.mimeType || "binary"} file '${att.name}'. Note: Native audio/video/PDF binary parsing requires Google Gemini or extracted text.]`
+          );
         }
       }
       if (fileNotes.length > 0) {
@@ -299,9 +343,13 @@ async function streamOpenAiCompatibleProvider(params: {
   messages: ChatMessageInput[];
   webContext?: string;
   signal?: AbortSignal;
+  onThought?: (text: string) => void;
   onChunk: (text: string) => void;
 }): Promise<void> {
-  const validated = validateExternalEndpointUrl(params.endpointBase);
+  const validated =
+    params.providerId === "ollama"
+      ? validateOllamaEndpointUrl(params.endpointBase)
+      : validateExternalEndpointUrl(params.endpointBase);
   const cleanBase = validated.toString().replace(/\/+$/, "");
   const completionsUrl = cleanBase.endsWith("/chat/completions")
     ? cleanBase
@@ -377,8 +425,15 @@ async function streamOpenAiCompatibleProvider(params: {
         if (!payloadStr || payloadStr === "[DONE]") continue;
         try {
           const chunkJson = JSON.parse(payloadStr) as {
-            choices?: Array<{ delta?: { content?: string } }>;
+            choices?: Array<{
+              delta?: { content?: string; reasoning_content?: string };
+            }>;
           };
+          const thoughtPiece = chunkJson.choices?.[0]?.delta?.reasoning_content;
+          if (thoughtPiece) {
+            emitted = true;
+            params.onThought?.(thoughtPiece);
+          }
           const piece = chunkJson.choices?.[0]?.delta?.content;
           if (piece) {
             emitted = true;
@@ -411,19 +466,52 @@ async function streamAnthropicProvider(params: {
   const formattedMessages = params.messages.map((m, idx) => {
     const isLastUser = idx === params.messages.length - 1 && m.role === "user";
     let body = m.content || "";
+    const contentBlocks: Array<Record<string, unknown>> = [];
+
     if (m.attachments?.length) {
-      const notes = m.attachments
-        .map((a) =>
-          a.textContent
-            ? `[File ${a.name}]:\n${a.textContent.slice(0, 12000)}`
-            : `[Attached ${a.name}]`
-        )
-        .join("\n");
-      body = `${notes}\n\n${body}`.trim();
+      const notes: string[] = [];
+      for (const a of m.attachments) {
+        if (a.dataBase64 && /^image\/(jpeg|png|gif|webp)$/i.test(a.mimeType)) {
+          contentBlocks.push({
+            type: "image",
+            source: {
+              type: "base64",
+              media_type: a.mimeType,
+              data: a.dataBase64,
+            },
+          });
+        } else if (a.dataBase64 && a.mimeType === "application/pdf") {
+          contentBlocks.push({
+            type: "document",
+            source: {
+              type: "base64",
+              media_type: "application/pdf",
+              data: a.dataBase64,
+            },
+          });
+        } else if (a.textContent) {
+          notes.push(`[File ${a.name}]:\n${a.textContent.slice(0, 12000)}`);
+        } else {
+          notes.push(`[Attached ${a.mimeType || "file"}: ${a.name}]`);
+        }
+      }
+      if (notes.length > 0) {
+        body = `${notes.join("\n")}\n\n${body}`.trim();
+      }
     }
+
     if (isLastUser && params.webContext) {
       body = `${body}\n\n${params.webContext}`;
     }
+
+    if (contentBlocks.length > 0) {
+      contentBlocks.push({ type: "text", text: body || "Analyze attachments." });
+      return {
+        role: m.role === "assistant" ? ("assistant" as const) : ("user" as const),
+        content: contentBlocks,
+      };
+    }
+
     return {
       role: m.role === "assistant" ? ("assistant" as const) : ("user" as const),
       content: body || "...",
@@ -497,6 +585,87 @@ async function streamAnthropicProvider(params: {
   }
 }
 
+export type RouterErrorCode =
+  | "NO_PROVIDER_CONFIGURED"
+  | "AUTH_OR_QUOTA"
+  | "NETWORK_TIMEOUT"
+  | "PROVIDER_ERROR";
+
+export function classifyRouterError(err: unknown): {
+  code: RouterErrorCode;
+  status: number;
+  message: string;
+  retryable: boolean;
+} {
+  const raw = err instanceof Error ? err.message : String(err);
+  if (/401|403|API_KEY_INVALID|PERMISSION_DENIED|invalid x-api-key|incorrect api key/i.test(raw)) {
+    return {
+      code: "AUTH_OR_QUOTA",
+      status: 403,
+      message: "API key rejected or missing permission for this model provider.",
+      retryable: false,
+    };
+  }
+  if (/429|RESOURCE_EXHAUSTED|rate limit|quota/i.test(raw)) {
+    return {
+      code: "AUTH_OR_QUOTA",
+      status: 429,
+      message: "Provider usage rate limit or quota reached.",
+      retryable: true,
+    };
+  }
+  if (/abort|timeout|timed out|ECONNRESET|ENOTFOUND|ECONNREFUSED|fetch failed|network|502|503|504/i.test(raw)) {
+    return {
+      code: "NETWORK_TIMEOUT",
+      status: 504,
+      message: "Network timeout or temporary service unavailability while contacting the AI provider.",
+      retryable: true,
+    };
+  }
+  return {
+    code: "PROVIDER_ERROR",
+    status: 500,
+    message: raw.length > 220 ? `${raw.slice(0, 220)}...` : raw,
+    retryable: false,
+  };
+}
+
+async function runWithRetryBeforeOutput<T>(
+  fn: () => Promise<T>,
+  hasEmittedOutput: () => boolean,
+  signal?: AbortSignal,
+  maxRetries = 2
+): Promise<T> {
+  let attempt = 0;
+  while (true) {
+    try {
+      return await fn();
+    } catch (err) {
+      if (signal?.aborted || hasEmittedOutput()) {
+        throw err;
+      }
+      const classified = classifyRouterError(err);
+      if (!classified.retryable || attempt >= maxRetries) {
+        throw err;
+      }
+      attempt++;
+      const jitter = Math.floor(Math.random() * 250);
+      const delay = 500 * Math.pow(2, attempt - 1) + jitter;
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          signal?.removeEventListener("abort", onAbort);
+          resolve();
+        }, delay);
+        const onAbort = () => {
+          clearTimeout(timer);
+          reject(new Error("Request aborted"));
+        };
+        signal?.addEventListener("abort", onAbort, { once: true });
+      });
+    }
+  }
+}
+
 export async function executeRoutedChat(params: {
   provider: AiChatProviderId;
   model: string;
@@ -509,108 +678,162 @@ export async function executeRoutedChat(params: {
   onChunk: (text: string) => void;
 }): Promise<void> {
   const startedAt = Date.now();
+  let emittedAny = false;
+  const emitChunk = (text: string) => {
+    if (text) emittedAny = true;
+    params.onChunk(text);
+  };
+  const emitThought = (text: string) => {
+    if (text) emittedAny = true;
+    params.onThought?.(text);
+  };
 
   try {
-    if (params.provider === "gemini") {
-      const ai = getAiClient();
-      const contents = buildGeminiContents(params.messages);
-      if (params.webContext) {
-        const lastIdx = contents.length - 1;
-        const lastContent = lastIdx >= 0 ? contents[lastIdx] : undefined;
-        if (lastContent && lastContent.role === "user") {
-          lastContent.parts = lastContent.parts ?? [];
-          lastContent.parts.push({ text: `\n\n${params.webContext}` });
-        }
-      }
+    await runWithRetryBeforeOutput(
+      async () => {
+        if (params.provider === "gemini") {
+          const ai = getAiClient();
+          const contents = buildGeminiContents(params.messages);
+          if (params.webContext) {
+            const lastIdx = contents.length - 1;
+            const lastContent = lastIdx >= 0 ? contents[lastIdx] : undefined;
+            if (lastContent && lastContent.role === "user") {
+              lastContent.parts = lastContent.parts ?? [];
+              lastContent.parts.push({ text: `\n\n${params.webContext}` });
+            }
+          }
 
-      const runGemini = async (modelToRun: string, withThinking: boolean) => {
-        const config: {
-          systemInstruction: string;
-          thinkingConfig?: { thinkingLevel: ThinkingLevel; includeThoughts?: boolean };
-        } = { systemInstruction: params.systemInstruction };
+          const runGemini = async (modelToRun: string, withThinking: boolean) => {
+            const timeoutCtrl = new AbortController();
+            const timer = setTimeout(() => timeoutCtrl.abort(), 45000);
+            const onParentAbort = () => timeoutCtrl.abort();
+            params.signal?.addEventListener("abort", onParentAbort, { once: true });
 
-        if (withThinking && !modelToRun.includes("flash-lite")) {
-          config.thinkingConfig = params.autoDeepThinking
-            ? { thinkingLevel: ThinkingLevel.XHIGH, includeThoughts: true }
-            : { thinkingLevel: ThinkingLevel.LOW };
-        }
+            try {
+              const config: {
+                systemInstruction: string;
+                abortSignal: AbortSignal;
+                thinkingConfig?: { thinkingLevel: ThinkingLevel; includeThoughts?: boolean };
+              } = {
+                systemInstruction: params.systemInstruction,
+                abortSignal: timeoutCtrl.signal,
+              };
 
-        const stream = await ai.models.generateContentStream({
-          model: modelToRun,
-          contents,
-          config,
-        });
+              if (withThinking && !modelToRun.includes("flash-lite")) {
+                config.thinkingConfig = params.autoDeepThinking
+                  ? { thinkingLevel: ThinkingLevel.XHIGH, includeThoughts: true }
+                  : { thinkingLevel: ThinkingLevel.LOW };
+              }
 
-        for await (const chunk of stream) {
-          if (params.signal?.aborted) break;
-          const parts = chunk.candidates?.[0]?.content?.parts;
-          if (Array.isArray(parts)) {
-            for (const part of parts) {
-              const p = part as { text?: string; thought?: boolean };
-              if (p.thought && p.text) {
-                params.onThought?.(p.text);
-              } else if (p.text) {
-                params.onChunk(p.text);
+              const stream = await ai.models.generateContentStream({
+                model: modelToRun,
+                contents,
+                config,
+              });
+
+              for await (const chunk of stream) {
+                if (params.signal?.aborted || timeoutCtrl.signal.aborted) break;
+                const parts = chunk.candidates?.[0]?.content?.parts;
+                if (Array.isArray(parts)) {
+                  for (const part of parts) {
+                    const p = part as { text?: string; thought?: boolean };
+                    if (p.thought && p.text) {
+                      emitThought(p.text);
+                    } else if (p.text) {
+                      emitChunk(p.text);
+                    }
+                  }
+                } else if (chunk.text) {
+                  emitChunk(chunk.text);
+                }
+              }
+
+              if (timeoutCtrl.signal.aborted && !params.signal?.aborted && !emittedAny) {
+                throw new Error("Gemini request timed out after 45 seconds.");
+              }
+            } finally {
+              clearTimeout(timer);
+              params.signal?.removeEventListener("abort", onParentAbort);
+            }
+          };
+
+          const geminiFallbacks = Array.from(
+            new Set([
+              params.model || "gemini-4-hydrogen",
+              "gemini-4-hydrogen",
+              "gemini-3.5-flash-lite",
+              "gemini-2.5-flash",
+            ])
+          );
+          let lastGeminiErr: unknown;
+          let completedGemini = false;
+          for (const candidateModel of geminiFallbacks) {
+            try {
+              const useThinking = !candidateModel.includes("flash-lite") && !candidateModel.includes("2.5-flash");
+              await runGemini(candidateModel, useThinking);
+              completedGemini = true;
+              break;
+            } catch (candidateErr) {
+              lastGeminiErr = candidateErr;
+              if (params.signal?.aborted || emittedAny) {
+                throw candidateErr;
               }
             }
-          } else if (chunk.text) {
-            params.onChunk(chunk.text);
           }
-        }
-      };
-
-      try {
-        await runGemini(params.model || "gemini-4-hydrogen", true);
-      } catch (firstErr) {
-        if (params.signal?.aborted) throw firstErr;
-        // Safe fallback inside Gemini family only if requested default model failed
-        if (params.model !== "gemini-3.5-flash-lite") {
-          await runGemini("gemini-3.5-flash-lite", false);
+          if (!completedGemini) {
+            throw lastGeminiErr ?? new Error("Gemini model fallback chain failed.");
+          }
+        } else if (params.provider === "anthropic") {
+          const secret = getDecryptedSecret("anthropic");
+          if (!secret?.apiKey) throw new Error("Anthropic API key is missing.");
+          await streamAnthropicProvider({
+            apiKey: secret.apiKey,
+            modelName: params.model,
+            systemInstruction: params.systemInstruction,
+            messages: params.messages,
+            webContext: params.webContext,
+            signal: params.signal,
+            onChunk: emitChunk,
+          });
         } else {
-          throw firstErr;
+          const rec = getIntegrationRecord(params.provider);
+          const secret = getDecryptedSecret(params.provider);
+          const defaultEndpoints: Partial<Record<AiChatProviderId, string>> = {
+            openai: "https://api.openai.com/v1",
+            openrouter: "https://openrouter.ai/api/v1",
+            groq: "https://api.groq.com/openai/v1",
+            mistral: "https://api.mistral.ai/v1",
+            deepseek: "https://api.deepseek.com/v1",
+            ollama: process.env.OLLAMA_BASE_URL?.trim() || "http://127.0.0.1:11434",
+          };
+          const base =
+            (params.provider === "ollama" ? process.env.OLLAMA_BASE_URL?.trim() : undefined) ||
+            rec?.endpointUrl ||
+            defaultEndpoints[params.provider];
+          if (!base) {
+            throw new Error(`Endpoint URL missing for ${params.provider}.`);
+          }
+          if (!secret?.apiKey && params.provider !== "opensource_llm" && params.provider !== "ollama") {
+            throw new Error(`API key missing for ${params.provider}.`);
+          }
+          await streamOpenAiCompatibleProvider({
+            providerId: params.provider,
+            endpointBase: base,
+            apiKey: secret?.apiKey,
+            modelName: params.model,
+            systemInstruction: params.systemInstruction,
+            messages: params.messages,
+            webContext: params.webContext,
+            signal: params.signal,
+            onThought: emitThought,
+            onChunk: emitChunk,
+          });
         }
-      }
-    } else if (params.provider === "anthropic") {
-      const secret = getDecryptedSecret("anthropic");
-      if (!secret?.apiKey) throw new Error("Anthropic API key is missing.");
-      await streamAnthropicProvider({
-        apiKey: secret.apiKey,
-        modelName: params.model,
-        systemInstruction: params.systemInstruction,
-        messages: params.messages,
-        webContext: params.webContext,
-        signal: params.signal,
-        onChunk: params.onChunk,
-      });
-    } else {
-      const rec = getIntegrationRecord(params.provider);
-      const secret = getDecryptedSecret(params.provider);
-      const defaultEndpoints: Partial<Record<AiChatProviderId, string>> = {
-        openai: "https://api.openai.com/v1",
-        openrouter: "https://openrouter.ai/api/v1",
-        groq: "https://api.groq.com/openai/v1",
-        mistral: "https://api.mistral.ai/v1",
-        deepseek: "https://api.deepseek.com/v1",
-      };
-      const base = rec?.endpointUrl || defaultEndpoints[params.provider];
-      if (!base) {
-        throw new Error(`Endpoint URL missing for ${params.provider}.`);
-      }
-      if (!secret?.apiKey && params.provider !== "opensource_llm") {
-        throw new Error(`API key missing for ${params.provider}.`);
-      }
-      await streamOpenAiCompatibleProvider({
-        providerId: params.provider,
-        endpointBase: base,
-        apiKey: secret?.apiKey,
-        modelName: params.model,
-        systemInstruction: params.systemInstruction,
-        messages: params.messages,
-        webContext: params.webContext,
-        signal: params.signal,
-        onChunk: params.onChunk,
-      });
-    }
+      },
+      () => emittedAny,
+      params.signal,
+      2
+    );
 
     incrementIntegrationUsage(params.provider);
     recordPluginLog({
@@ -632,3 +855,97 @@ export async function executeRoutedChat(params: {
     throw err;
   }
 }
+
+export async function executeStructuredProviderTurn(params: {
+  provider: AiChatProviderId;
+  model: string;
+  systemInstruction: string;
+  messages: ChatMessageInput[];
+  signal?: AbortSignal;
+}): Promise<string> {
+  let collected = "";
+  await executeRoutedChat({
+    provider: params.provider,
+    model: params.model,
+    systemInstruction: params.systemInstruction,
+    messages: params.messages,
+    autoDeepThinking: false,
+    signal: params.signal,
+    onChunk: (chunk) => {
+      collected += chunk;
+    },
+  });
+  return collected.trim();
+}
+
+export interface ModelComparisonResultItem {
+  provider: AiChatProviderId;
+  providerName: string;
+  model: string;
+  status: "ok" | "error" | "disconnected";
+  output: string;
+  latencyMs: number;
+  wordCount: number;
+}
+
+export async function compareModelsAcrossProviders(params: {
+  prompt: string;
+  providers?: AiChatProviderId[];
+  signal?: AbortSignal;
+}): Promise<ModelComparisonResultItem[]> {
+  const allCandidates = listAvailableAiModels();
+  const targets = params.providers?.length
+    ? allCandidates.filter((c) => params.providers!.includes(c.provider))
+    : allCandidates.filter((c) => c.connected && c.enabled).slice(0, 3);
+
+  const selected = targets.length > 0 ? targets.slice(0, 4) : allCandidates.slice(0, 2);
+
+  return await Promise.all(
+    selected.map(async (cand) => {
+      if (!cand.connected || !cand.enabled) {
+        return {
+          provider: cand.provider,
+          providerName: cand.providerName,
+          model: cand.model,
+          status: "disconnected" as const,
+          output: `${cand.providerName} is not connected or enabled in Integrations.`,
+          latencyMs: 0,
+          wordCount: 0,
+        };
+      }
+      const startedAt = Date.now();
+      try {
+        const text = await executeStructuredProviderTurn({
+          provider: cand.provider,
+          model: cand.model,
+          systemInstruction:
+            "You are participating in a side-by-side AETHER model benchmark. Give a concise, clear, accurate answer.",
+          messages: [{ role: "user", content: params.prompt }],
+          signal: params.signal,
+        });
+        const words = text.trim() ? text.trim().split(/\s+/).length : 0;
+        return {
+          provider: cand.provider,
+          providerName: cand.providerName,
+          model: cand.model,
+          status: "ok" as const,
+          output: text,
+          latencyMs: Date.now() - startedAt,
+          wordCount: words,
+        };
+      } catch (err) {
+        return {
+          provider: cand.provider,
+          providerName: cand.providerName,
+          model: cand.model,
+          status: "error" as const,
+          output: err instanceof Error ? err.message : "Provider comparison failed.",
+          latencyMs: Date.now() - startedAt,
+          wordCount: 0,
+        };
+      }
+    })
+  );
+}
+
+

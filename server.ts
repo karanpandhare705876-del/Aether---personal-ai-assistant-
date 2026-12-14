@@ -2,21 +2,14 @@ import "dotenv/config";
 import express from "express";
 import path from "node:path";
 import { createServer as createViteServer } from "vite";
-import {
-  type Content,
-  type FunctionDeclaration,
-  type Part,
-  ThinkingLevel,
-  Type,
-} from "@google/genai";
+import { type Part } from "@google/genai";
 import { getAiClient, getGeminiApiKey } from "./server/gemini.ts";
 import {
-  checkWorkspaceDiagnostics,
-  executeSandboxCommand,
-  type SandboxFile,
-} from "./server/sandbox.ts";
-import { type WebSearchResult } from "./server/webSearch.ts";
-import { generateBuiltinResponse } from "./server/localAssistant.ts";
+  buildStructuredResearchReport,
+  performLiveWebSearch,
+  type WebSearchResult,
+} from "./server/webSearch.ts";
+import { tryDeterministicLocalUtility } from "./server/localAssistant.ts";
 import {
   formatFriendlyAiError,
   getOpenAiApiKey,
@@ -40,24 +33,98 @@ import {
 } from "./server/integrationsVault.ts";
 import {
   getVoiceSystemStatus,
+  loadPersistedVoiceSettings,
+  normalizeServerVoiceId,
+  savePersistedVoiceSettings,
   synthesizeVoiceSpeech,
+  verifyVoiceOutput,
+  type PersistedVoiceSettings,
   type VoiceEmotion,
   type VoiceIdentityId,
   type VoiceLanguage,
   type VoiceProviderId,
 } from "./server/voiceEngine.ts";
 import {
+  discoverConnectedTools,
   INTELLIGENCE_SUBSYSTEMS,
   orchestrateIntelligenceTurn,
+  runCollectiveCollaboration,
+  runIsolatedExperiment,
   type UserProfileContextInput,
 } from "./server/intelligenceCore.ts";
 import {
-  type ChatAttachmentInput,
+  type AgentRole,
+  advanceEvolutionCycle,
+  approveAutonomousJob,
+  cancelAutonomousJob,
+  createAutonomousJob,
+  createCustomAgent,
+  createEventRule,
+  deleteAutonomousJob,
+  deleteCustomAgent,
+  deleteEventRule,
+  getEvolutionStatus,
+  getTwinMetrics,
+  listAutonomousJobs,
+  listCustomAgents,
+  listEventRules,
+  listWorkflowHistories,
+  proposeWorkflowImprovement,
+  recordTwinInteraction,
+  retryAutonomousJob,
+  rollbackWorkflowVersion,
+  startAutonomousScheduler,
+} from "./server/autonomousWorker.ts";
+import {
+  analyzeMatchDataset,
+  fetchPublicGamingStats,
+  parseGamingTelemetryPayload,
+} from "./server/gamingIntelligence.ts";
+import {
+  clearSecurityAuditLogs,
+  getSecurityAuditLogs,
+} from "./server/safetyGuardian.ts";
+import {
+  type AiChatProviderId,
   type ChatMessageInput,
+  classifyRouterError,
+  compareModelsAcrossProviders,
   executeRoutedChat,
   listAvailableAiModels,
   type ModelRouterPreference,
 } from "./server/modelRouter.ts";
+import {
+  createSkill,
+  deleteSkill,
+  listSkills,
+  rollbackSkillVersion,
+  runBenchmarkSuite,
+  type SkillLibraryItem,
+  updateSkillWithVersion,
+} from "./server/learningEngine.ts";
+import {
+  analyzeIdeProjectDiagnostics,
+  commitIdeProject,
+  createIdeFolder,
+  createIdeProject,
+  createIdeSnapshot,
+  deleteIdeFile,
+  deleteIdeProject,
+  ensureDefaultIdeProject,
+  exportIdeProjectZipBuffer,
+  generateProjectReadme,
+  getIdeGitDiff,
+  getIdeGitStatus,
+  type IdeRunMode,
+  type IdeTemplateId,
+  inspectAndroidCompanion,
+  listIdeProjects,
+  listIdeSnapshots,
+  readIdeFile,
+  rollbackIdeSnapshot,
+  runIdeCommand,
+  writeIdeFile,
+} from "./server/ideWorkspace.ts";
 
 const PORT = Number(process.env.PORT ?? 3000);
 const IS_PROD = process.env.NODE_ENV === "production";
@@ -76,84 +143,6 @@ function writeSse(
   res.write(`data: ${JSON.stringify(payload)}\n\n`);
 }
 
-function buildGeminiContents(messages: ChatMessageInput[]): Content[] {
-  const contents: Content[] = [];
-  for (const msg of messages) {
-    const parts: Part[] = [];
-    if (msg.attachments && msg.attachments.length > 0) {
-      for (const att of msg.attachments) {
-        if (att.dataBase64 && att.mimeType) {
-          parts.push({
-            inlineData: {
-              mimeType: att.mimeType,
-              data: att.dataBase64,
-            },
-          });
-        } else if (att.textContent) {
-          parts.push({
-            text: `[Attached File: ${att.name}]\n\`\`\`\n${att.textContent.slice(0, 32000)}\n\`\`\``,
-          });
-        }
-      }
-    }
-    const textBody =
-      typeof msg.content === "string"
-        ? msg.content
-        : typeof (msg as unknown as { text?: string }).text === "string"
-        ? (msg as unknown as { text: string }).text
-        : "";
-    if (textBody.trim()) {
-      parts.push({ text: textBody });
-    }
-    if (parts.length > 0) {
-      contents.push({
-        role: msg.role === "assistant" ? "model" : "user",
-        parts,
-      });
-    }
-  }
-  return contents;
-}
-
-function validateGitHubIdentifier(value: string, label: string): string {
-  const trimmed = value.trim();
-  if (!/^[a-zA-Z0-9._-]{1,100}$/.test(trimmed)) {
-    throw new Error(`Invalid GitHub ${label}.`);
-  }
-  return trimmed;
-}
-
-function parseGitHubRepoSlug(input: string): { owner: string; repo: string } {
-  const trimmed = input.trim().replace(/\.git$/i, "").replace(/\/+$/, "");
-  const urlMatch = trimmed.match(
-    /^https?:\/\/github\.com\/([a-zA-Z0-9._-]+)\/([a-zA-Z0-9._-]+)(?:\/.*)?$/i
-  );
-  if (urlMatch) {
-    return {
-      owner: validateGitHubIdentifier(urlMatch[1], "owner"),
-      repo: validateGitHubIdentifier(urlMatch[2], "repo"),
-    };
-  }
-  const parts = trimmed.split("/");
-  if (parts.length === 2) {
-    return {
-      owner: validateGitHubIdentifier(parts[0], "owner"),
-      repo: validateGitHubIdentifier(parts[1], "repo"),
-    };
-  }
-  throw new Error(
-    "Enter a repository as 'owner/repo' or 'https://github.com/owner/repo'."
-  );
-}
-
-function sanitizeWorkspacePath(rawPath: string): string {
-  const cleaned = rawPath.replace(/\\/g, "/").replace(/^\/+/, "").trim();
-  if (!cleaned || cleaned.includes("..")) {
-    throw new Error(`Invalid file path: ${rawPath}`);
-  }
-  return cleaned;
-}
-
 async function createApp(): Promise<express.Express> {
   const app = express();
   app.use(express.json({ limit: "25mb" }));
@@ -169,12 +158,33 @@ async function createApp(): Promise<express.Express> {
     });
   });
 
-  // Dual Voice System Status (AIRA & ATLAS + Real Provider Connectivity)
+  // Unified AERIS Voice System Status & Disk Persistence (MIKASA / HINATA / ITACHI)
   app.get("/api/voice/status", (_req, res) => {
     res.json({
       ok: true,
       ...getVoiceSystemStatus(),
     });
+  });
+
+  app.get("/api/voice/settings", (_req, res) => {
+    res.json({
+      ok: true,
+      settings: loadPersistedVoiceSettings(),
+    });
+  });
+
+  app.put("/api/voice/settings", (req, res) => {
+    try {
+      const incoming = (req.body?.settings ?? req.body) as Partial<PersistedVoiceSettings>;
+      const saved = savePersistedVoiceSettings(incoming);
+      res.json({
+        ok: true,
+        settings: saved,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to save voice settings.";
+      res.status(400).json({ error: msg });
+    }
   });
 
   // Live Web Search Endpoint
@@ -219,7 +229,8 @@ async function createApp(): Promise<express.Express> {
         userProfile,
         modelRouterPref,
         forceOffline = false,
-        voiceIdentity = "aira",
+        voiceIdentity = "aeris",
+        activeCompanion = "aeris",
       } = req.body as {
         messages?: ChatMessageInput[];
         deepThinking?: boolean;
@@ -233,7 +244,10 @@ async function createApp(): Promise<express.Express> {
         modelRouterPref?: ModelRouterPreference;
         forceOffline?: boolean;
         voiceIdentity?: VoiceIdentityId;
+        activeCompanion?: "aether" | "aeris";
       };
+
+      const normalizedVoice = normalizeServerVoiceId(voiceIdentity);
 
       if (!Array.isArray(messages) || messages.length === 0) {
         writeSse(res, "error", { error: "Messages array is required." });
@@ -267,7 +281,8 @@ async function createApp(): Promise<express.Express> {
         userProfile,
         modelRouterPref,
         forceOffline,
-        voiceIdentity,
+        voiceIdentity: normalizedVoice,
+        activeCompanion,
         signal: requestAbort.signal,
       });
 
@@ -312,6 +327,19 @@ async function createApp(): Promise<express.Express> {
           : "";
 
       const isLocked = modelRouterPref?.mode === "locked";
+      let lastRouterError: ReturnType<typeof classifyRouterError> | null = null;
+      let lastFailedProviderLabel = "";
+
+      try {
+        recordTwinInteraction({
+          prompt: lastUserMsg,
+          companion: activeCompanion === "aether" ? "aether" : "aeris",
+          thinkingDepth: plan.reasoningMeta.thinkingDepth,
+        });
+      } catch {
+        // Non-fatal twin telemetry failure
+      }
+
       for (const candidate of plan.candidates) {
         if (requestAbort.signal.aborted) {
           res.end();
@@ -325,6 +353,7 @@ async function createApp(): Promise<express.Express> {
             activeModel: candidate.model,
             detectedLanguage: plan.detectedLanguage,
             enginesUsed: plan.enginesActivated,
+            reasoningMeta: plan.reasoningMeta,
           });
 
           await executeRoutedChat({
@@ -347,42 +376,64 @@ async function createApp(): Promise<express.Express> {
             res.end();
             return;
           }
-          // If the user explicitly locked a model, do NOT silently switch to another model!
+          lastRouterError = classifyRouterError(err);
+          lastFailedProviderLabel = `${candidate.providerName} (${candidate.model})`;
           if (isLocked) {
-            const info = formatFriendlyAiError(err);
             writeSse(res, "error", {
-              error: `${candidate.providerName} (${candidate.model}) failed: ${info.friendlyMessage}`,
+              error: `${lastFailedProviderLabel} failed: ${lastRouterError.message}`,
+              errorCode: lastRouterError.code,
             });
             res.end();
             return;
           }
-          // Otherwise Auto Router tries the next available connected candidate
         }
       }
 
-      // Built-in Fallback (with Live Web Results if fetched)
-      writeSse(res, "meta", {
-        providerMode:
-          liveResults.length > 0 ? "online-web-fallback" : "offline-builtin",
-        activeProvider: "builtin",
-        activeProviderName: "Local Fallback",
-        activeModel: "aether-local",
-        detectedLanguage: plan.detectedLanguage,
-        enginesUsed: plan.enginesActivated,
-      });
-      const builtInText = generateBuiltinResponse(lastUserMsg, liveResults);
-      writeSse(res, "chunk", { text: builtInText });
-      if (searchFailureMessage) {
-        writeSse(res, "chunk", {
-          text: `\n\n*${searchFailureMessage}*`,
+      // Deterministic utility (math, unit conversion, date, JSON format, greeting) or fetched web results
+      const localUtility = tryDeterministicLocalUtility(lastUserMsg, liveResults);
+      if (localUtility && (localUtility.kind !== "greeting" || forceOffline || plan.candidates.length === 0)) {
+        writeSse(res, "meta", {
+          providerMode: liveResults.length > 0 ? "online-web-fallback" : "offline-builtin",
+          activeProvider: "builtin",
+          activeProviderName: liveResults.length > 0 ? "Web Search Fallback" : "Local Utility",
+          activeModel: "aether-local",
+          detectedLanguage: plan.detectedLanguage,
+          enginesUsed: plan.enginesActivated,
+          reasoningMeta: plan.reasoningMeta,
         });
+        writeSse(res, "chunk", { text: localUtility.content });
+        if (lastRouterError) {
+          writeSse(res, "chunk", {
+            text: `\n\n*Note: Online model (${lastFailedProviderLabel}) was unreachable: ${lastRouterError.message}*`,
+          });
+        }
+        writeSse(res, "done", {});
+        res.end();
+        return;
       }
-      writeSse(res, "done", {});
+
+      if (plan.candidates.length === 0) {
+        writeSse(res, "error", {
+          error: forceOffline
+            ? "Offline local mode is active, and this request requires a connected language model. Turn off Offline Only or connect an AI provider in Plugins & APIs."
+            : "No online language model is configured yet. Connect an AI provider (Gemini, OpenAI, Anthropic, OpenRouter, Groq, or DeepSeek) in Plugins & APIs, or configure a server key.",
+          errorCode: "NO_PROVIDER_CONFIGURED",
+        });
+        res.end();
+        return;
+      }
+
+      writeSse(res, "error", {
+        error: `${lastFailedProviderLabel || "Online language model"} could not complete this request: ${
+          lastRouterError?.message || "Connection failed"
+        }`,
+        errorCode: lastRouterError?.code || "PROVIDER_ERROR",
+      });
       res.end();
     } catch (err) {
       if (!requestAbort.signal.aborted) {
         const info = formatFriendlyAiError(err);
-        writeSse(res, "error", { error: info.friendlyMessage });
+        writeSse(res, "error", { error: info.friendlyMessage, errorCode: "PROVIDER_ERROR" });
       }
       res.end();
     }
@@ -529,12 +580,12 @@ async function createApp(): Promise<express.Express> {
     }
   });
 
-  // Dual Voice Text-to-Speech Endpoint (AIRA & ATLAS + Multi-Provider)
+  // Unified AETHER & AERIS Voice Text-to-Speech Endpoints
   app.post("/api/tts", async (req, res) => {
     try {
       const {
         text,
-        voiceIdentity = "aira",
+        voiceIdentity = "aeris",
         voiceName,
         provider = "auto",
         language = "auto",
@@ -543,7 +594,7 @@ async function createApp(): Promise<express.Express> {
         pitch,
       } = req.body as {
         text?: string;
-        voiceIdentity?: VoiceIdentityId;
+        voiceIdentity?: VoiceIdentityId | string;
         voiceName?: string;
         provider?: VoiceProviderId;
         language?: VoiceLanguage;
@@ -557,8 +608,13 @@ async function createApp(): Promise<express.Express> {
         return;
       }
 
-      const resolvedIdentity: VoiceIdentityId =
-        voiceIdentity === "atlas" || voiceName === "Charon" ? "atlas" : "aira";
+      const resolvedIdentity: VoiceIdentityId = normalizeServerVoiceId(
+        voiceName === "Charon"
+          ? "aether"
+          : voiceName === "Aoede"
+          ? "hinata"
+          : voiceIdentity
+      );
 
       const result = await synthesizeVoiceSpeech({
         text,
@@ -581,37 +637,106 @@ async function createApp(): Promise<express.Express> {
     }
   });
 
-  // Audio Transcription endpoint (gemini-3.5-transcribe)
+  app.post("/api/tts/verify", async (req, res) => {
+    try {
+      const { voiceIdentity = "aeris", provider = "auto", language = "auto" } = req.body as {
+        voiceIdentity?: string;
+        provider?: VoiceProviderId;
+        language?: VoiceLanguage;
+      };
+      const verification = await verifyVoiceOutput({
+        voiceIdentity,
+        provider,
+        language,
+      });
+      res.json(verification);
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        message: err instanceof Error ? err.message : "Voice verification failed.",
+      });
+    }
+  });
+
+  // Audio Transcription endpoint (Gemini primary + OpenAI Whisper fallback with Hindi/English/Hinglish detection)
   app.post("/api/transcribe", async (req, res) => {
     try {
-      const { audioBase64, mimeType = "audio/webm" } = req.body as {
+      const { audioBase64, mimeType = "audio/webm", language = "auto" } = req.body as {
         audioBase64?: string;
         mimeType?: string;
+        language?: "auto" | "en-IN" | "hi-IN" | "en-US";
       };
       if (!audioBase64) {
         res.status(400).json({ error: "Audio payload is required." });
         return;
       }
 
-      const ai = getAiClient();
-      const response = await ai.models.generateContent({
-        model: "gemini-3.5-transcribe",
-        contents: {
-          parts: [
-            {
-              inlineData: {
-                mimeType,
-                data: audioBase64,
+      if (getGeminiApiKey()) {
+        const ai = getAiClient();
+        const langInstruction =
+          language === "hi-IN"
+            ? "The speaker is speaking Hindi (possibly mixed with English technical words). Transcribe Hindi cleanly in Devanagari script and keep English technical words accurate."
+            : language === "en-IN" || language === "en-US"
+            ? "The speaker is speaking English. Transcribe accurately in English."
+            : "Detect the spoken language automatically (English, Hindi in Devanagari, or natural Hinglish). Return only the exact transcribed speech with proper punctuation and no commentary.";
+        const response = await ai.models.generateContent({
+          model: "gemini-3.5-transcribe",
+          contents: {
+            parts: [
+              {
+                inlineData: {
+                  mimeType,
+                  data: audioBase64,
+                },
               },
-            },
-            {
-              text: "Transcribe the spoken words accurately. Return only the transcribed text with proper punctuation.",
-            },
-          ],
-        },
-      });
+              {
+                text: `${langInstruction} Do not add labels, quotes, or explanations.`,
+              },
+            ],
+          },
+        });
+        const text = (response.text ?? "").trim();
+        const detectedLanguage = /[\u0900-\u097F]/.test(text) ? "hi-IN" : "en-IN";
+        res.json({ text, detectedLanguage, provider: "gemini-3.5-transcribe" });
+        return;
+      }
 
-      res.json({ text: (response.text ?? "").trim() });
+      const openAiKey = getOpenAiApiKey();
+      const openAiRec = getIntegrationRecord("openai");
+      if (openAiKey && (openAiRec ? openAiRec.connected && openAiRec.permissions.generateContent : true)) {
+        const buf = Buffer.from(audioBase64, "base64");
+        const ext = mimeType.includes("mp4") ? "mp4" : mimeType.includes("wav") ? "wav" : "webm";
+        const form = new FormData();
+        form.append("file", new Blob([buf], { type: mimeType }), `recording.${ext}`);
+        form.append("model", "whisper-1");
+        if (language === "hi-IN") form.append("language", "hi");
+        else if (language === "en-IN" || language === "en-US") form.append("language", "en");
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 30000);
+        try {
+          const resp = await fetch("https://api.openai.com/v1/audio/transcriptions", {
+            method: "POST",
+            headers: { Authorization: `Bearer ${openAiKey}` },
+            body: form,
+            signal: controller.signal,
+          });
+          if (!resp.ok) {
+            throw new Error(`OpenAI Whisper HTTP ${resp.status}`);
+          }
+          const json = (await resp.json()) as { text?: string };
+          const text = (json.text ?? "").trim();
+          const detectedLanguage = /[\u0900-\u097F]/.test(text) ? "hi-IN" : "en-IN";
+          res.json({ text, detectedLanguage, provider: "whisper-1" });
+          return;
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+
+      res.status(400).json({
+        error:
+          "Audio transcription requires an active Gemini server key or connected OpenAI API integration, or use live browser speech recognition.",
+      });
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Transcription failed.";
       res.status(500).json({ error: msg });
@@ -755,6 +880,27 @@ async function createApp(): Promise<express.Express> {
     }
   });
 
+  app.post("/api/models/compare", async (req, res) => {
+    try {
+      const { prompt, providers } = req.body as {
+        prompt?: string;
+        providers?: AiChatProviderId[];
+      };
+      if (!prompt || !prompt.trim()) {
+        res.status(400).json({ error: "Prompt is required to compare models." });
+        return;
+      }
+      const results = await compareModelsAcrossProviders({
+        prompt: prompt.trim(),
+        providers: Array.isArray(providers) ? providers : undefined,
+      });
+      res.json({ ok: true, results });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Model comparison failed.";
+      res.status(500).json({ error: msg });
+    }
+  });
+
   // Plugin Audit Logs & Read-Only Exchange Data Endpoints
   app.get("/api/plugins/logs", (_req, res) => {
     res.json({ logs: getPluginLogs() });
@@ -781,684 +927,612 @@ async function createApp(): Promise<express.Express> {
     }
   });
 
-  // Sandbox static diagnostics
-  app.post("/api/sandbox/check", async (req, res) => {
-    try {
-      const { files } = req.body as { files?: SandboxFile[] };
-      if (!Array.isArray(files)) {
-        res.status(400).json({ error: "files array is required." });
-        return;
-      }
-      const diagnostics = await checkWorkspaceDiagnostics(files);
-      res.json({ diagnostics });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : "Diagnostic check failed.";
-      res.status(500).json({ error: msg });
-    }
-  });
-
-  // Sandbox command execution
-  app.post("/api/sandbox/exec", async (req, res) => {
-    try {
-      const { command, files } = req.body as {
-        command?: string;
-        files?: SandboxFile[];
-      };
-      if (!command || !Array.isArray(files)) {
-        res.status(400).json({ error: "command and files are required." });
-        return;
-      }
-      const result = await executeSandboxCommand(command, files);
-      res.json(result);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : "Execution failed.";
-      res.status(500).json({ error: msg });
-    }
-  });
-
-  // Autonomous AI Coding Agent
-  app.post("/api/coding-agent", async (req, res) => {
-    res.setHeader("Content-Type", "text/event-stream");
-    res.setHeader("Cache-Control", "no-cache");
-    res.setHeader("Connection", "keep-alive");
-
-    let clientAborted = false;
-    res.on("close", () => {
-      if (!res.writableEnded) {
-        clientAborted = true;
-      }
+  // Intelligence Overview, Collective Multi-Agent, Deep Research & Experimentation Lab
+  app.get("/api/intelligence/overview", (_req, res) => {
+    res.json({
+      ok: true,
+      subsystems: INTELLIGENCE_SUBSYSTEMS,
+      tools: discoverConnectedTools(),
+      twin: getTwinMetrics(),
+      securityLogs: getSecurityAuditLogs().slice(0, 40),
+      jobs: listAutonomousJobs(),
+      workflowHistories: listWorkflowHistories(),
+      provider: getProviderHealth(),
     });
-
-    try {
-      const {
-        prompt,
-        history = [],
-        files = [],
-        openFilePath = "",
-        previewErrors = [],
-        projectType = "web",
-      } = req.body as {
-        prompt?: string;
-        history?: Array<{ role: "user" | "assistant"; content: string }>;
-        files?: SandboxFile[];
-        openFilePath?: string;
-        previewErrors?: string[];
-        projectType?: string;
-      };
-
-      if (!prompt || !prompt.trim()) {
-        writeSse(res, "error", { error: "Prompt is required." });
-        res.end();
-        return;
-      }
-
-      const workspaceMap = new Map<string, string>();
-      for (const f of files) {
-        try {
-          const clean = sanitizeWorkspacePath(f.path);
-          workspaceMap.set(clean, f.content);
-        } catch {
-          // Skip invalid paths
-        }
-      }
-
-      const agentTools: FunctionDeclaration[] = [
-        {
-          name: "list_files",
-          description: "List all file paths currently in the Code Editor workspace.",
-          parameters: { type: Type.OBJECT, properties: {} },
-        },
-        {
-          name: "read_file",
-          description: "Read the full contents of a file in the workspace.",
-          parameters: {
-            type: Type.OBJECT,
-            properties: {
-              path: { type: Type.STRING, description: "Relative file path." },
-            },
-            required: ["path"],
-          },
-        },
-        {
-          name: "write_file",
-          description:
-            "Create a new file or write complete contents in the Code Editor workspace (creates parent folders automatically). Prefer patch_file for small edits to existing files.",
-          parameters: {
-            type: Type.OBJECT,
-            properties: {
-              path: { type: Type.STRING, description: "Relative file path." },
-              content: { type: Type.STRING, description: "Complete file contents." },
-            },
-            required: ["path", "content"],
-          },
-        },
-        {
-          name: "patch_file",
-          description:
-            "Surgically replace exact target text in an existing file without touching unrelated code.",
-          parameters: {
-            type: Type.OBJECT,
-            properties: {
-              path: { type: Type.STRING, description: "Relative file path." },
-              oldText: { type: Type.STRING, description: "Exact existing snippet." },
-              newText: { type: Type.STRING, description: "Replacement snippet." },
-            },
-            required: ["path", "oldText", "newText"],
-          },
-        },
-        {
-          name: "delete_file",
-          description: "Delete a file from the workspace.",
-          parameters: {
-            type: Type.OBJECT,
-            properties: {
-              path: { type: Type.STRING, description: "Relative file path." },
-            },
-            required: ["path"],
-          },
-        },
-        {
-          name: "check_diagnostics",
-          description:
-            "Check static syntax, JSON, HTML/inline-JS, JS/TS esbuild checks, and Python syntax checks.",
-          parameters: { type: Type.OBJECT, properties: {} },
-        },
-        {
-          name: "run_command",
-          description:
-            "Execute a command in the integrated terminal ('ls', 'lint', 'test', 'node <file>', 'tsx <file>', 'python3 <file>').",
-          parameters: {
-            type: Type.OBJECT,
-            properties: {
-              command: { type: Type.STRING, description: "Command to run." },
-            },
-            required: ["command"],
-          },
-        },
-        {
-          name: "refresh_preview",
-          description: "Refresh Live Preview iframe after writing browser files.",
-          parameters: {
-            type: Type.OBJECT,
-            properties: {
-              entryFile: { type: Type.STRING, description: "Entry HTML file." },
-            },
-          },
-        },
-      ];
-
-      const projectGuidanceMap: Record<string, string> = {
-        website:
-          "Target Project Type: Website — build responsive multi-section HTML/CSS/JS pages with semantic structure, crisp typography, accessible navigation, and working interactive forms.",
-        web:
-          "Target Project Type: Web Application — build a clean modular web app ('index.html', 'styles.css', 'app.js') with stateful interactive components, persistence, and unit tests.",
-        game:
-          "Target Project Type: Game — build a smooth 60fps HTML5 Canvas / Web Audio game with score, restart, keyboard & touch controls, and logic unit tests.",
-        mobile:
-          "Target Project Type: Mobile App — build a touch-first mobile web app with >=44px tap targets, bottom navigation or thumb controls, and responsive viewport layout.",
-        node:
-          "Target Project Type: Node.js / TypeScript — build clean modular '.ts' / '.js' files, 'package.json', and 'node:test' test files, and run them with 'tsx' / 'node' / 'test'.",
-        python:
-          "Target Project Type: Python — build clean modular '.py' scripts with main execution & unittest/assert checks and run them via 'python3 <file>'.",
-      };
-
-      const systemInstruction = [
-        "You are AETHER, an autonomous software engineer inside the AETHER Code Editor.",
-        projectGuidanceMap[projectType] ?? projectGuidanceMap.web,
-        "WORKFLOW RULES:",
-        "1. Read existing files first (list_files / read_file) before changing an existing project.",
-        "2. Use patch_file for targeted updates to existing files, and write_file for new files or scaffolds.",
-        "3. Always run check_diagnostics and relevant tests ('test' or runtime execution) after edits and fix any errors immediately.",
-        "4. Call refresh_preview when updating browser-rendered projects (website, web, game, mobile).",
-        "5. Respond concisely with the files changed, checks passed, and any clear explanation requested.",
-      ].join("\n");
-
-      const workspaceKeys = [...workspaceMap.keys()].sort();
-      const contextBanner = [
-        `Selected Project Type: ${projectType}`,
-        `Open Tab: ${openFilePath || "(none)"}`,
-        `Workspace Files (${workspaceKeys.length}): ${
-          workspaceKeys.length > 24
-            ? `${workspaceKeys.slice(0, 24).join(", ")} ... (+${workspaceKeys.length - 24} more via list_files)`
-            : workspaceKeys.join(", ") || "(empty)"
-        }`,
-        previewErrors.length > 0
-          ? `Preview Errors:\n${previewErrors.join("\n")}`
-          : "",
-      ]
-        .filter(Boolean)
-        .join("\n");
-
-      const conversationContents: Content[] = [];
-      for (const h of history.slice(-8)) {
-        if (h.content.trim()) {
-          conversationContents.push({
-            role: h.role === "assistant" ? "model" : "user",
-            parts: [{ text: h.content }],
-          });
-        }
-      }
-      conversationContents.push({
-        role: "user",
-        parts: [{ text: `${contextBanner}\n\nRequest:\n${prompt}` }],
-      });
-
-      if (!getGeminiApiKey()) {
-        const fileArr: SandboxFile[] = [...workspaceMap.entries()].map(
-          ([p, c]) => ({ path: p, content: c })
-        );
-        const diags = await checkWorkspaceDiagnostics(fileArr);
-        writeSse(res, "diagnostics", { diagnostics: diags });
-        writeSse(res, "agent_text", {
-          text: `Checked ${fileArr.length} file(s): **${diags.length} issue(s)** found. Connect an AI provider key in environment secrets to enable autonomous code generation.`,
-        });
-        writeSse(res, "done", {});
-        res.end();
-        return;
-      }
-
-      const ai = getAiClient();
-      const maxSteps = 12;
-
-      for (let step = 0; step < maxSteps; step++) {
-        if (clientAborted) break;
-        const response = await ai.models.generateContent({
-          model: "gemini-4-hydrogen",
-          contents: conversationContents,
-          config: {
-            systemInstruction,
-            thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH },
-            tools: [{ functionDeclarations: agentTools }],
-          },
-        });
-
-        const candidateContent = response.candidates?.[0]?.content;
-        const calls = response.functionCalls;
-
-        if (response.text && response.text.trim()) {
-          writeSse(res, "agent_text", { text: response.text });
-        }
-
-        if (!calls || calls.length === 0) break;
-        if (candidateContent) conversationContents.push(candidateContent);
-
-        const responseParts: Part[] = [];
-        for (const call of calls) {
-          const toolName = call.name ?? "unknown";
-          const args = (call.args ?? {}) as Record<string, unknown>;
-          writeSse(res, "tool_call", {
-            name: toolName,
-            args:
-              toolName === "write_file"
-                ? { path: args.path, bytes: String(args.content ?? "").length }
-                : args,
-          });
-
-          let resultPayload: Record<string, unknown> = {};
-          try {
-            if (toolName === "list_files") {
-              resultPayload = { files: [...workspaceMap.keys()].sort() };
-            } else if (toolName === "read_file") {
-              const p = sanitizeWorkspacePath(String(args.path ?? ""));
-              resultPayload = workspaceMap.has(p)
-                ? { path: p, content: workspaceMap.get(p) }
-                : { error: `File not found: ${p}` };
-            } else if (toolName === "write_file") {
-              const p = sanitizeWorkspacePath(String(args.path ?? ""));
-              const content = String(args.content ?? "");
-              workspaceMap.set(p, content);
-              writeSse(res, "file_write", { path: p, content });
-              resultPayload = { ok: true, path: p, bytes: content.length };
-            } else if (toolName === "patch_file") {
-              const p = sanitizeWorkspacePath(String(args.path ?? ""));
-              const oldText = String(args.oldText ?? "");
-              const newText = String(args.newText ?? "");
-              const current = workspaceMap.get(p);
-              if (current === undefined) {
-                resultPayload = { error: `File not found: ${p}` };
-              } else if (!oldText || !current.includes(oldText)) {
-                resultPayload = { error: `Target snippet not found in ${p}.` };
-              } else {
-                const updated = current.replace(oldText, newText);
-                workspaceMap.set(p, updated);
-                writeSse(res, "file_write", { path: p, content: updated });
-                resultPayload = { ok: true, path: p, bytes: updated.length };
-              }
-            } else if (toolName === "delete_file") {
-              const p = sanitizeWorkspacePath(String(args.path ?? ""));
-              const existed = workspaceMap.delete(p);
-              if (existed) writeSse(res, "file_delete", { path: p });
-              resultPayload = { ok: existed, path: p };
-            } else if (toolName === "check_diagnostics") {
-              const fileArr: SandboxFile[] = [...workspaceMap.entries()].map(
-                ([p, c]) => ({ path: p, content: c })
-              );
-              const diagnostics = await checkWorkspaceDiagnostics(fileArr);
-              writeSse(res, "diagnostics", { diagnostics });
-              resultPayload = {
-                errorCount: diagnostics.filter((d) => d.severity === "error").length,
-                diagnostics,
-              };
-            } else if (toolName === "run_command") {
-              const command = String(args.command ?? "");
-              const fileArr: SandboxFile[] = [...workspaceMap.entries()].map(
-                ([p, c]) => ({ path: p, content: c })
-              );
-              const execRes = await executeSandboxCommand(command, fileArr);
-              writeSse(res, "terminal_log", { command, ...execRes });
-              resultPayload = { ...execRes };
-            } else if (toolName === "refresh_preview") {
-              const entryFile = String(args.entryFile ?? "index.html");
-              writeSse(res, "preview_refresh", { entryFile });
-              resultPayload = { ok: true, entryFile };
-            } else {
-              resultPayload = { error: `Unknown tool: ${toolName}` };
-            }
-          } catch (toolErr) {
-            resultPayload = {
-              error: toolErr instanceof Error ? toolErr.message : "Tool execution failed",
-            };
-          }
-
-          writeSse(res, "tool_result", {
-            name: toolName,
-            ok: !("error" in resultPayload),
-          });
-          responseParts.push({
-            functionResponse: {
-              id: call.id,
-              name: toolName,
-              response: resultPayload,
-            },
-          });
-        }
-
-        conversationContents.push({ role: "user", parts: responseParts });
-      }
-
-      const finalFiles: SandboxFile[] = [...workspaceMap.entries()].map(
-        ([p, c]) => ({ path: p, content: c })
-      );
-      const finalDiagnostics = await checkWorkspaceDiagnostics(finalFiles);
-      writeSse(res, "diagnostics", { diagnostics: finalDiagnostics });
-      writeSse(res, "done", {});
-      res.end();
-    } catch (err) {
-      const info = formatFriendlyAiError(err);
-      writeSse(res, "error", { error: info.friendlyMessage });
-      res.end();
-    }
   });
 
-  // GitHub Integration endpoints (also reads stored token from backend vault if omitted)
-  app.post("/api/github/user", async (req, res) => {
+  app.post("/api/intelligence/collaborate", async (req, res) => {
     try {
-      const { token } = req.body as { token?: string };
-      if (!token || !token.trim()) {
-        res.status(400).json({ error: "GitHub Personal Access Token is required." });
-        return;
-      }
-      const headers = {
-        Authorization: `Bearer ${token.trim()}`,
-        Accept: "application/vnd.github+json",
-        "User-Agent": "AETHER-IDE",
+      const { prompt, companion, webSearch = true, modelRouterPref } = req.body as {
+        prompt?: string;
+        companion?: "aether" | "aeris";
+        webSearch?: boolean;
+        modelRouterPref?: ModelRouterPreference;
       };
-      const userRes = await fetch("https://api.github.com/user", { headers });
-      if (!userRes.ok) {
-        res.status(userRes.status).json({ error: "Invalid GitHub token or unauthorized." });
+      if (!prompt || !prompt.trim()) {
+        res.status(400).json({ error: "Prompt is required for collective collaboration." });
         return;
       }
-      const userData = (await userRes.json()) as { login: string; avatar_url?: string };
-      const reposRes = await fetch(
-        "https://api.github.com/user/repos?sort=updated&per_page=20",
-        { headers }
-      );
-      const reposData = reposRes.ok
-        ? ((await reposRes.json()) as Array<{
-            full_name: string;
-            default_branch: string;
-            private: boolean;
-          }>)
-        : [];
-      res.json({
-        login: userData.login,
-        avatarUrl: userData.avatar_url,
-        repos: reposData.map((r) => ({
-          fullName: r.full_name,
-          defaultBranch: r.default_branch,
-          isPrivate: r.private,
-        })),
+      const result = await runCollectiveCollaboration({
+        prompt: prompt.trim(),
+        companion: companion === "aeris" ? "aeris" : "aether",
+        webSearch: Boolean(webSearch),
+        modelRouterPref,
       });
+      res.json({ ok: true, result });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : "GitHub lookup failed.";
+      const msg = err instanceof Error ? err.message : "Collective collaboration failed.";
       res.status(500).json({ error: msg });
     }
   });
 
-  app.post("/api/github/import", async (req, res) => {
+  app.post("/api/intelligence/research", async (req, res) => {
     try {
-      const { repo, branch, token } = req.body as {
-        repo?: string;
-        branch?: string;
-        token?: string;
-      };
-      if (!repo) {
-        res.status(400).json({ error: "Repository slug or GitHub URL is required." });
+      const { query } = req.body as { query?: string };
+      if (!query || !query.trim()) {
+        res.status(400).json({ error: "Research query is required." });
         return;
       }
-      const { owner, repo: repoName } = parseGitHubRepoSlug(repo);
-      const headers: Record<string, string> = {
-        Accept: "application/vnd.github+json",
-        "User-Agent": "AETHER-IDE",
-      };
-      if (token?.trim()) headers.Authorization = `Bearer ${token.trim()}`;
-
-      const metaRes = await fetch(
-        `https://api.github.com/repos/${owner}/${repoName}`,
-        { headers }
-      );
-      if (!metaRes.ok) {
-        res.status(metaRes.status).json({
-          error: `Repository '${owner}/${repoName}' could not be accessed (${metaRes.status}).`,
-        });
-        return;
-      }
-      const meta = (await metaRes.json()) as { default_branch: string };
-      const targetBranch = branch?.trim()
-        ? validateGitHubIdentifier(branch, "branch")
-        : meta.default_branch;
-
-      const treeRes = await fetch(
-        `https://api.github.com/repos/${owner}/${repoName}/git/trees/${targetBranch}?recursive=1`,
-        { headers }
-      );
-      if (!treeRes.ok) {
-        res.status(treeRes.status).json({
-          error: `Could not read branch '${targetBranch}' tree.`,
-        });
-        return;
-      }
-      const treeData = (await treeRes.json()) as {
-        tree: Array<{ path: string; type: string; size?: number }>;
-      };
-
-      const textExt = new Set([
-        ".ts",
-        ".tsx",
-        ".js",
-        ".jsx",
-        ".mjs",
-        ".json",
-        ".html",
-        ".css",
-        ".scss",
-        ".md",
-        ".txt",
-        ".py",
-        ".yml",
-        ".yaml",
-        ".toml",
-        ".env.example",
-        ".gitignore",
-        ".svg",
-      ]);
-
-      const blobs = treeData.tree
-        .filter((item) => {
-          if (item.type !== "blob") return false;
-          if ((item.size ?? 0) > 200_000) return false;
-          if (item.path.includes("node_modules/") || item.path.includes("dist/")) {
-            return false;
-          }
-          const ext = path.extname(item.path).toLowerCase();
-          const base = path.basename(item.path).toLowerCase();
-          return (
-            textExt.has(ext) ||
-            base === "dockerfile" ||
-            base === "license" ||
-            base === ".gitignore" ||
-            base === ".env.example"
-          );
-        })
-        .slice(0, 45);
-
-      const importedFiles: SandboxFile[] = [];
-      for (const blob of blobs) {
-        const fileRes = await fetch(
-          `https://api.github.com/repos/${owner}/${repoName}/contents/${blob.path
-            .split("/")
-            .map(encodeURIComponent)
-            .join("/")}?ref=${encodeURIComponent(targetBranch)}`,
-          { headers }
-        );
-        if (!fileRes.ok) continue;
-        const fileJson = (await fileRes.json()) as {
-          content?: string;
-          encoding?: string;
-        };
-        if (fileJson.content && fileJson.encoding === "base64") {
-          const decoded = Buffer.from(
-            fileJson.content.replace(/\n/g, ""),
-            "base64"
-          ).toString("utf8");
-          importedFiles.push({
-            path: sanitizeWorkspacePath(blob.path),
-            content: decoded,
-          });
-        }
-      }
-
-      res.json({
-        owner,
-        repo: repoName,
-        branch: targetBranch,
-        files: importedFiles,
-      });
+      const searchRes = await performLiveWebSearch(query.trim());
+      const report = buildStructuredResearchReport(searchRes);
+      res.json({ ok: true, report, cacheHit: searchRes.cacheHit });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : "GitHub import failed.";
+      const msg = err instanceof Error ? err.message : "Deep research failed.";
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.post("/api/intelligence/experiment", async (req, res) => {
+    try {
+      const { prompt, variants, modelRouterPref } = req.body as {
+        prompt?: string;
+        variants?: Array<{ label: string; strategyPrompt: string }>;
+        modelRouterPref?: ModelRouterPreference;
+      };
+      if (!prompt || !prompt.trim() || !Array.isArray(variants) || variants.length === 0) {
+        res.status(400).json({ error: "Prompt and at least one strategy variant are required." });
+        return;
+      }
+      const safeVariants = variants
+        .slice(0, 3)
+        .map((v, idx) => ({
+          label: String(v?.label || `Variant ${idx + 1}`).slice(0, 48),
+          strategyPrompt: String(v?.strategyPrompt || "Answer clearly.").slice(0, 600),
+        }));
+      const result = await runIsolatedExperiment({
+        prompt: prompt.trim(),
+        variants: safeVariants,
+        modelRouterPref,
+      });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Experiment run failed.";
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  // Autonomous Worker & Scheduler Queue API + Dynamic Custom Agents + Event Rules
+  app.get("/api/worker/jobs", (_req, res) => {
+    res.json({
+      jobs: listAutonomousJobs(),
+      customAgents: listCustomAgents(),
+      eventRules: listEventRules(),
+    });
+  });
+
+  app.post("/api/worker/jobs", (req, res) => {
+    try {
+      const { goal, companion, agentRole, priority, dependsOnJobId, mode, intervalMinutes, runImmediately } = req.body as {
+        goal?: string;
+        companion?: "aether" | "aeris";
+        agentRole?: AgentRole | string;
+        priority?: "low" | "medium" | "high" | "critical";
+        dependsOnJobId?: string;
+        mode?: "goal" | "interval" | "research";
+        intervalMinutes?: number;
+        runImmediately?: boolean;
+      };
+      if (!goal || !goal.trim()) {
+        res.status(400).json({ error: "Goal is required." });
+        return;
+      }
+      const job = createAutonomousJob({
+        goal: goal.trim(),
+        companion: companion === "aether" ? "aether" : "aeris",
+        agentRole,
+        priority,
+        dependsOnJobId,
+        mode: mode === "interval" || mode === "research" ? mode : "goal",
+        intervalMinutes: typeof intervalMinutes === "number" ? intervalMinutes : undefined,
+        runImmediately: runImmediately !== false,
+      });
+      res.json({ ok: true, job });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to create job.";
       res.status(400).json({ error: msg });
     }
   });
 
-  app.post("/api/github/push", async (req, res) => {
+  app.get("/api/worker/agents", (_req, res) => {
+    res.json({ ok: true, agents: listCustomAgents() });
+  });
+
+  app.post("/api/worker/agents", (req, res) => {
     try {
-      const { repo, branch = "main", message, files, token } = req.body as {
-        repo?: string;
-        branch?: string;
-        message?: string;
-        files?: SandboxFile[];
-        token?: string;
+      const { name, roleTitle, focusArea, systemDirective, priority } = req.body as {
+        name?: string;
+        roleTitle?: string;
+        focusArea?: string;
+        systemDirective?: string;
+        priority?: "low" | "medium" | "high";
       };
-      if (!repo || !token?.trim() || !Array.isArray(files) || files.length === 0) {
-        res.status(400).json({
-          error: "Repository, GitHub token, and at least one file are required.",
-        });
-        return;
-      }
-
-      const { owner, repo: repoName } = parseGitHubRepoSlug(repo);
-      const safeBranch = validateGitHubIdentifier(branch, "branch");
-      const commitMessage =
-        message?.trim() || "Update project files from AETHER Code Editor";
-
-      const headers = {
-        Authorization: `Bearer ${token.trim()}`,
-        Accept: "application/vnd.github+json",
-        "Content-Type": "application/json",
-        "User-Agent": "AETHER-IDE",
-      };
-
-      const refRes = await fetch(
-        `https://api.github.com/repos/${owner}/${repoName}/git/ref/heads/${safeBranch}`,
-        { headers }
-      );
-      if (!refRes.ok) {
-        res.status(refRes.status).json({
-          error: `Branch '${safeBranch}' not found on ${owner}/${repoName}.`,
-        });
-        return;
-      }
-      const refJson = (await refRes.json()) as { object: { sha: string } };
-      const latestCommitSha = refJson.object.sha;
-
-      const commitRes = await fetch(
-        `https://api.github.com/repos/${owner}/${repoName}/git/commits/${latestCommitSha}`,
-        { headers }
-      );
-      if (!commitRes.ok) {
-        res.status(502).json({ error: "Failed to fetch base commit." });
-        return;
-      }
-      const commitJson = (await commitRes.json()) as { tree: { sha: string } };
-
-      const treeEntries: Array<{
-        path: string;
-        mode: string;
-        type: string;
-        sha: string;
-      }> = [];
-
-      for (const f of files.slice(0, 60)) {
-        const cleanPath = sanitizeWorkspacePath(f.path);
-        const blobRes = await fetch(
-          `https://api.github.com/repos/${owner}/${repoName}/git/blobs`,
-          {
-            method: "POST",
-            headers,
-            body: JSON.stringify({ content: f.content, encoding: "utf-8" }),
-          }
-        );
-        if (!blobRes.ok) continue;
-        const blobJson = (await blobRes.json()) as { sha: string };
-        treeEntries.push({
-          path: cleanPath,
-          mode: "100644",
-          type: "blob",
-          sha: blobJson.sha,
-        });
-      }
-
-      const newTreeRes = await fetch(
-        `https://api.github.com/repos/${owner}/${repoName}/git/trees`,
-        {
-          method: "POST",
-          headers,
-          body: JSON.stringify({
-            base_tree: commitJson.tree.sha,
-            tree: treeEntries,
-          }),
-        }
-      );
-      if (!newTreeRes.ok) {
-        res.status(502).json({ error: "Failed to create Git tree." });
-        return;
-      }
-      const newTreeJson = (await newTreeRes.json()) as { sha: string };
-
-      const newCommitRes = await fetch(
-        `https://api.github.com/repos/${owner}/${repoName}/git/commits`,
-        {
-          method: "POST",
-          headers,
-          body: JSON.stringify({
-            message: commitMessage,
-            tree: newTreeJson.sha,
-            parents: [latestCommitSha],
-          }),
-        }
-      );
-      if (!newCommitRes.ok) {
-        res.status(502).json({ error: "Failed to create Git commit." });
-        return;
-      }
-      const newCommitJson = (await newCommitRes.json()) as {
-        sha: string;
-        html_url: string;
-      };
-
-      const updateRefRes = await fetch(
-        `https://api.github.com/repos/${owner}/${repoName}/git/refs/heads/${safeBranch}`,
-        {
-          method: "PATCH",
-          headers,
-          body: JSON.stringify({ sha: newCommitJson.sha }),
-        }
-      );
-      if (!updateRefRes.ok) {
-        res.status(502).json({ error: "Failed to update branch ref." });
-        return;
-      }
-
-      res.json({
-        ok: true,
-        commitSha: newCommitJson.sha,
-        commitUrl: newCommitJson.html_url,
+      const agent = createCustomAgent({
+        name: name || "",
+        roleTitle: roleTitle || "",
+        focusArea: focusArea || "",
+        systemDirective: systemDirective || "",
+        priority,
       });
+      res.json({ ok: true, agent });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : "GitHub push failed.";
-      res.status(400).json({ error: msg });
+      res.status(400).json({ error: err instanceof Error ? err.message : "Failed to create agent." });
     }
   });
+
+  app.delete("/api/worker/agents/:id", (req, res) => {
+    deleteCustomAgent(req.params.id);
+    res.json({ ok: true });
+  });
+
+  app.get("/api/worker/rules", (_req, res) => {
+    res.json({ ok: true, rules: listEventRules() });
+  });
+
+  app.post("/api/worker/rules", (req, res) => {
+    try {
+      const { name, eventType, goalTemplate, agentRole } = req.body as {
+        name?: string;
+        eventType?: "job_completed" | "research_finished" | "security_alert" | "manual_trigger";
+        goalTemplate?: string;
+        agentRole?: string;
+      };
+      const rule = createEventRule({
+        name: name || "",
+        eventType: eventType || "manual_trigger",
+        goalTemplate: goalTemplate || "",
+        agentRole,
+      });
+      res.json({ ok: true, rule });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : "Failed to create event rule." });
+    }
+  });
+
+  app.delete("/api/worker/rules/:id", (req, res) => {
+    deleteEventRule(req.params.id);
+    res.json({ ok: true });
+  });
+
+  // 24/7 Continuous Evolution Cycle API
+  app.get("/api/evolution/status", (_req, res) => {
+    res.json({ ok: true, evolution: getEvolutionStatus() });
+  });
+
+  app.post("/api/evolution/cycle", (_req, res) => {
+    res.json({ ok: true, evolution: advanceEvolutionCycle() });
+  });
+
+  // Gaming Data Intelligence API (Authorized Public Stats + CSV/JSON Telemetry Analysis)
+  app.post("/api/gaming/analyze", (req, res) => {
+    try {
+      const { datasetText, sourceLabel } = req.body as {
+        datasetText?: string;
+        sourceLabel?: string;
+      };
+      if (!datasetText || !datasetText.trim()) {
+        res.status(400).json({ error: "Match telemetry JSON or CSV text is required." });
+        return;
+      }
+      const parsed = parseGamingTelemetryPayload(datasetText);
+      const report = analyzeMatchDataset(parsed, sourceLabel || "Uploaded Match Dataset");
+      res.json({ ok: true, report });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : "Failed to analyze dataset." });
+    }
+  });
+
+  app.post("/api/gaming/fetch-public", async (req, res) => {
+    try {
+      const { platform, handleOrId } = req.body as {
+        platform?: "chess_com" | "opendota";
+        handleOrId?: string;
+      };
+      if (platform !== "chess_com" && platform !== "opendota") {
+        res.status(400).json({ error: "Platform must be 'chess_com' or 'opendota'." });
+        return;
+      }
+      if (!handleOrId || !handleOrId.trim()) {
+        res.status(400).json({ error: "Player handle or numeric Steam32 ID is required." });
+        return;
+      }
+      const stats = await fetchPublicGamingStats({ platform, handleOrId });
+      res.json({ ok: true, stats });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : "Public stats lookup failed." });
+    }
+  });
+
+  app.post("/api/worker/jobs/:id/approve", async (req, res) => {
+    try {
+      const job = await approveAutonomousJob(req.params.id);
+      res.json({ ok: true, job });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Approval failed.";
+      res.status(404).json({ error: msg });
+    }
+  });
+
+  app.post("/api/worker/jobs/:id/retry", (req, res) => {
+    try {
+      const job = retryAutonomousJob(req.params.id);
+      res.json({ ok: true, job });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Retry failed.";
+      res.status(404).json({ error: msg });
+    }
+  });
+
+  app.post("/api/worker/jobs/:id/cancel", (req, res) => {
+    try {
+      const job = cancelAutonomousJob(req.params.id);
+      res.json({ ok: true, job });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Cancel failed.";
+      res.status(404).json({ error: msg });
+    }
+  });
+
+  app.delete("/api/worker/jobs/:id", (req, res) => {
+    deleteAutonomousJob(req.params.id);
+    res.json({ ok: true });
+  });
+
+  // Self-Improving Workflow Engine & Safe Version Rollback
+  app.get("/api/workflows/versions", (_req, res) => {
+    res.json({ histories: listWorkflowHistories() });
+  });
+
+  app.post("/api/workflows/improve", async (req, res) => {
+    try {
+      const { workflowId, name, currentPrompt, feedbackContext } = req.body as {
+        workflowId?: string;
+        name?: string;
+        currentPrompt?: string;
+        feedbackContext?: string;
+      };
+      if (!workflowId || !currentPrompt) {
+        res.status(400).json({ error: "workflowId and currentPrompt are required." });
+        return;
+      }
+      const outcome = await proposeWorkflowImprovement({
+        workflowId,
+        name: name || "Workflow",
+        currentPrompt,
+        feedbackContext,
+      });
+      res.json({ ok: true, ...outcome });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Improvement analysis failed.";
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.post("/api/workflows/rollback", (req, res) => {
+    try {
+      const { workflowId, version } = req.body as {
+        workflowId?: string;
+        version?: number;
+      };
+      if (!workflowId || typeof version !== "number") {
+        res.status(400).json({ error: "workflowId and version are required." });
+        return;
+      }
+      const history = rollbackWorkflowVersion(workflowId, version);
+      res.json({ ok: true, history });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Rollback failed.";
+      res.status(404).json({ error: msg });
+    }
+  });
+
+  // Security Guardian Audit Logs
+  app.get("/api/security/logs", (_req, res) => {
+    res.json({ logs: getSecurityAuditLogs() });
+  });
+
+  app.delete("/api/security/logs", (_req, res) => {
+    clearSecurityAuditLogs();
+    res.json({ ok: true });
+  });
+
+  // Controlled Learning Engine: Skill Library & Benchmark Runner
+  app.get("/api/learning/skills", (_req, res) => {
+    res.json({ ok: true, skills: listSkills() });
+  });
+
+  app.post("/api/learning/skills", (req, res) => {
+    try {
+      const { name, category, description, content } = req.body as {
+        name?: string;
+        category?: SkillLibraryItem["category"];
+        description?: string;
+        content?: string;
+      };
+      const skill = createSkill({
+        name: name || "",
+        category: category || "prompt",
+        description: description || "",
+        content: content || "",
+      });
+      res.json({ ok: true, skill });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : "Failed to create skill." });
+    }
+  });
+
+  app.put("/api/learning/skills/:id", (req, res) => {
+    try {
+      const { content, description, note } = req.body as {
+        content?: string;
+        description?: string;
+        note?: string;
+      };
+      const skill = updateSkillWithVersion({
+        id: req.params.id,
+        content: content || "",
+        description,
+        note,
+      });
+      res.json({ ok: true, skill });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : "Failed to update skill." });
+    }
+  });
+
+  app.post("/api/learning/skills/:id/rollback", (req, res) => {
+    try {
+      const { version } = req.body as { version?: number };
+      if (typeof version !== "number") {
+        res.status(400).json({ error: "Numeric version is required." });
+        return;
+      }
+      const skill = rollbackSkillVersion(req.params.id, version);
+      res.json({ ok: true, skill });
+    } catch (err) {
+      res.status(404).json({ error: err instanceof Error ? err.message : "Skill rollback failed." });
+    }
+  });
+
+  app.delete("/api/learning/skills/:id", (req, res) => {
+    deleteSkill(req.params.id);
+    res.json({ ok: true });
+  });
+
+  app.post("/api/learning/benchmark", async (_req, res) => {
+    try {
+      const report = await runBenchmarkSuite();
+      res.json({ ok: true, report });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : "Benchmark failed." });
+    }
+  });
+
+  // Live System Health Diagnostics
+  app.get("/api/system/health", (_req, res) => {
+    const provider = getProviderHealth();
+    const voice = getVoiceSystemStatus();
+    const ideProjects = listIdeProjects();
+    const mem = process.memoryUsage();
+    res.json({
+      ok: true,
+      timestamp: Date.now(),
+      uptimeSec: Math.round(process.uptime()),
+      memoryRssMb: Math.round(mem.rss / (1024 * 1024)),
+      heapUsedMb: Math.round(mem.heapUsed / (1024 * 1024)),
+      providerOnline: provider.online,
+      configuredProviders: provider.configuredProviders,
+      voiceProvidersOnline: voice.providers.filter((p) => p.available).map((p) => p.provider),
+      ideWorkspaceCount: ideProjects.length,
+      skillsCount: listSkills().length,
+      workerJobCount: listAutonomousJobs().length,
+      securityEventCount: getSecurityAuditLogs().length,
+    });
+  });
+
+  // MASTER IDE 1.0 Sandboxed Workspace API (Strictly Confined to .aether-projects/)
+  app.get("/api/ide/projects", (_req, res) => {
+    try {
+      res.json({ ok: true, projects: listIdeProjects() });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : "Failed to list projects." });
+    }
+  });
+
+  app.post("/api/ide/projects", (req, res) => {
+    try {
+      const { id, template } = req.body as { id?: string; template?: IdeTemplateId };
+      const project = createIdeProject({ id: id || "", template });
+      res.json({ ok: true, project });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : "Failed to create project." });
+    }
+  });
+
+  app.delete("/api/ide/projects/:id", (req, res) => {
+    try {
+      deleteIdeProject(req.params.id);
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(404).json({ error: err instanceof Error ? err.message : "Failed to delete project." });
+    }
+  });
+
+  app.get("/api/ide/projects/:id/files", (req, res) => {
+    try {
+      const filePath = String(req.query.path || "");
+      const file = readIdeFile(req.params.id, filePath);
+      res.json({ ok: true, file });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to read file.";
+      res.status(msg.includes("not found") ? 404 : 400).json({ error: msg });
+    }
+  });
+
+  app.put("/api/ide/projects/:id/files", (req, res) => {
+    try {
+      const { path: relPath, content, type } = req.body as {
+        path?: string;
+        content?: string;
+        type?: "file" | "folder";
+      };
+      if (type === "folder") {
+        createIdeFolder(req.params.id, relPath || "");
+        res.json({ ok: true });
+        return;
+      }
+      const node = writeIdeFile(req.params.id, relPath || "", content ?? "");
+      res.json({ ok: true, file: node });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : "Failed to write file." });
+    }
+  });
+
+  app.delete("/api/ide/projects/:id/files", (req, res) => {
+    try {
+      const filePath = String(req.query.path || "");
+      deleteIdeFile(req.params.id, filePath);
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : "Failed to delete file." });
+    }
+  });
+
+  app.get("/api/ide/projects/:id/snapshots", (req, res) => {
+    try {
+      res.json({ ok: true, snapshots: listIdeSnapshots(req.params.id) });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : "Failed to list snapshots." });
+    }
+  });
+
+  app.post("/api/ide/projects/:id/snapshots", (req, res) => {
+    try {
+      const { label } = req.body as { label?: string };
+      const snapshot = createIdeSnapshot(req.params.id, label);
+      res.json({ ok: true, snapshot: { id: snapshot.id, label: snapshot.label, createdAt: snapshot.createdAt } });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : "Failed to create snapshot." });
+    }
+  });
+
+  app.post("/api/ide/projects/:id/rollback", (req, res) => {
+    try {
+      const { snapshotId } = req.body as { snapshotId?: string };
+      if (!snapshotId) {
+        res.status(400).json({ error: "snapshotId is required." });
+        return;
+      }
+      const project = rollbackIdeSnapshot(req.params.id, snapshotId);
+      res.json({ ok: true, project });
+    } catch (err) {
+      res.status(404).json({ error: err instanceof Error ? err.message : "Rollback failed." });
+    }
+  });
+
+  app.get("/api/ide/projects/:id/export.zip", async (req, res) => {
+    try {
+      const zipBuf = await exportIdeProjectZipBuffer(req.params.id);
+      const safeName = req.params.id.replace(/[^a-zA-Z0-9_-]/g, "");
+      res.setHeader("Content-Type", "application/zip");
+      res.setHeader("Content-Disposition", `attachment; filename="${safeName}.zip"`);
+      res.send(zipBuf);
+    } catch (err) {
+      res.status(404).json({ error: err instanceof Error ? err.message : "ZIP export failed." });
+    }
+  });
+
+  app.post("/api/ide/projects/:id/docs", (req, res) => {
+    try {
+      const doc = generateProjectReadme(req.params.id);
+      res.json({ ok: true, doc });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : "Doc generation failed." });
+    }
+  });
+
+  app.get("/api/ide/projects/:id/git/status", async (req, res) => {
+    try {
+      const status = await getIdeGitStatus(req.params.id);
+      res.json({ ok: true, status });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : "Git status failed." });
+    }
+  });
+
+  app.get("/api/ide/projects/:id/git/diff", async (req, res) => {
+    try {
+      const diff = await getIdeGitDiff(req.params.id);
+      res.json({ ok: true, diff });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : "Git diff failed." });
+    }
+  });
+
+  app.post("/api/ide/projects/:id/git/commit", async (req, res) => {
+    try {
+      const { message } = req.body as { message?: string };
+      const outcome = await commitIdeProject(req.params.id, message || "");
+      res.json({ ok: true, ...outcome });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : "Git commit failed." });
+    }
+  });
+
+  app.post("/api/ide/projects/:id/run", async (req, res) => {
+    try {
+      const { mode, entryFile } = req.body as { mode?: IdeRunMode; entryFile?: string };
+      const allowedModes: IdeRunMode[] = ["node", "tsx", "python", "diagnostics", "test"];
+      if (!mode || !allowedModes.includes(mode)) {
+        res.status(400).json({ error: "Unsupported sandbox execution mode." });
+        return;
+      }
+      const result = await runIdeCommand(req.params.id, { mode, entryFile });
+      res.json({ ok: true, result });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : "Sandbox execution failed." });
+    }
+  });
+
+  app.get("/api/ide/projects/:id/analyze", (req, res) => {
+    try {
+      const analysis = analyzeIdeProjectDiagnostics(req.params.id);
+      res.json({ ok: true, analysis });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : "Workspace analysis failed." });
+    }
+  });
+
+  app.get("/api/ide/android-companion", async (_req, res) => {
+    try {
+      const report = await inspectAndroidCompanion();
+      res.json({ ok: true, ...report });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : "Inspection failed." });
+    }
+  });
+
+  ensureDefaultIdeProject();
+  startAutonomousScheduler();
 
   if (IS_PROD) {
     const distDir = path.resolve(process.cwd(), "dist");

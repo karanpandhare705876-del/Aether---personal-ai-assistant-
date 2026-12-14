@@ -1,6 +1,4 @@
-import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
-import ReactMarkdown from "react-markdown";
-import remarkGfm from "remark-gfm";
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Plus,
   Camera,
@@ -11,17 +9,13 @@ import {
   MicOff,
   Send,
   Square,
-  Copy,
   Check,
   Volume2,
   VolumeX,
-  Share2,
   X,
   ChevronDown,
-  ChevronUp,
   Trash2,
   FileText,
-  ExternalLink,
   Loader2,
   MessageSquarePlus,
   Search,
@@ -34,19 +28,18 @@ import {
   Library,
   Plug,
   MessageSquare,
-  AudioLines,
   Wand2,
   Pause,
   Play,
   Monitor,
   Boxes,
   Sliders,
-  ThumbsUp,
-  ThumbsDown,
-  Flag,
   Cpu,
   Database,
-  AlertTriangle,
+  Music,
+  Video,
+  RefreshCw,
+  Code2,
 } from "lucide-react";
 import {
   AetherActivityState,
@@ -54,6 +47,7 @@ import {
   AetherNotificationItem,
   AetherWorkflow,
   AiChatProviderId,
+  AssistantCompanionId,
   ChatAttachment,
   ChatConversation,
   ChatFeedbackEntry,
@@ -67,18 +61,21 @@ import {
   TaskManagerItem,
   UserProfileState,
   VoiceSettingsState,
-  WorkspaceProject,
 } from "../types/aether";
 import { AetherSafeBackupPayload } from "../architecture/aetherCapabilities";
 import { getActiveVoiceProfile } from "../utils/voiceProfiles";
 import { VoicePlaybackStatus, voiceAudioController } from "../utils/voicePlayer";
 import {
   AerisCommandType,
-  parseAerisVoiceCommand,
+  AppVoiceCommandType,
+  classifyVoiceCommand,
 } from "../utils/aerisVoiceCommands";
 import { CameraCaptureModal } from "./CameraCaptureModal";
 import { ShareMessageModal } from "./ShareMessageModal";
 import { MemorySettingsModal } from "./MemorySettingsModal";
+import { PermissionConsentModal, PermissionKind } from "./PermissionConsentModal";
+import { AetherLogo } from "./AetherLogo";
+import { ChatMessageRow } from "./ChatMessageRow";
 
 const ImagesStudio = lazy(() =>
   import("./ImagesStudio").then((m) => ({ default: m.ImagesStudio }))
@@ -103,6 +100,12 @@ const DataControlCenterView = lazy(() =>
 const WorkspaceHubView = lazy(() =>
   import("./WorkspaceHubView").then((m) => ({ default: m.WorkspaceHubView }))
 );
+const IntelligenceLabView = lazy(() =>
+  import("./IntelligenceLabView").then((m) => ({ default: m.IntelligenceLabView }))
+);
+const MasterIdeView = lazy(() =>
+  import("./MasterIdeView").then((m) => ({ default: m.MasterIdeView }))
+);
 
 interface MainChatbotProps {
   conversations: ChatConversation[];
@@ -113,13 +116,14 @@ interface MainChatbotProps {
   modelRouterPref: ModelRouterPreference;
   libraryItems: LibraryItem[];
   chatProjects: ChatProject[];
-  workspaceProjects: WorkspaceProject[];
+  activeCompanion: AssistantCompanionId;
   activeChatProjectId: string | null;
   isStreaming: boolean;
   voiceSettings: VoiceSettingsState;
   workflows: AetherWorkflow[];
   notifications: AetherNotificationItem[];
   tasks: TaskManagerItem[];
+  onChangeCompanion: (companion: AssistantCompanionId) => void;
   onUpdateVoiceSettings: (next: VoiceSettingsState) => void;
   onUpdateUserProfile: (next: UserProfileState) => void;
   onUpdateModelRouterPref: (next: ModelRouterPreference) => void;
@@ -135,6 +139,7 @@ interface MainChatbotProps {
   onOpenVoiceSettings: () => void;
   onSpeechAmplitude: (amp: number) => void;
   onAerisVoiceCommand?: (cmd: AerisCommandType) => void;
+  onAppVoiceCommand?: (cmd: AppVoiceCommandType, rawText?: string) => void;
   onUpdateMemoryPrefs: (prefs: AetherMemoryPreferences) => void;
   onSelectConversation: (id: string) => void;
   onNewConversation: (projectId?: string) => void;
@@ -150,6 +155,11 @@ interface MainChatbotProps {
   onRegenerateResponse: (
     assistantMsgId: string,
     options: { deepThinking: boolean; webSearch: boolean; forceWebSearch?: boolean }
+  ) => void;
+  onEditAndResendMessage: (
+    userMsgId: string,
+    newText: string,
+    options: { deepThinking: boolean; webSearch: boolean }
   ) => void;
   onStopStreaming: () => void;
   onActivityChange: (state: AetherActivityState) => void;
@@ -189,13 +199,6 @@ interface SpeechRecognitionInstance {
   stop: () => void;
 }
 
-const DISLIKE_REASONS = [
-  "Too long",
-  "Inaccurate",
-  "Code error",
-  "Off-topic",
-];
-
 const TabLoader = () => (
   <div className="flex flex-1 items-center justify-center bg-black text-xs text-neutral-400">
     <Loader2 className="mr-2 h-4 w-4 animate-spin text-white" />
@@ -212,13 +215,14 @@ export const MainChatbot: React.FC<MainChatbotProps> = ({
   modelRouterPref,
   libraryItems,
   chatProjects,
-  workspaceProjects,
+  activeCompanion,
   activeChatProjectId,
   isStreaming,
   voiceSettings,
   workflows,
   notifications,
   tasks,
+  onChangeCompanion,
   onUpdateVoiceSettings,
   onUpdateUserProfile,
   onUpdateModelRouterPref,
@@ -229,6 +233,7 @@ export const MainChatbot: React.FC<MainChatbotProps> = ({
   onOpenVoiceSettings,
   onSpeechAmplitude,
   onAerisVoiceCommand,
+  onAppVoiceCommand,
   onUpdateMemoryPrefs,
   onSelectConversation,
   onNewConversation,
@@ -238,6 +243,7 @@ export const MainChatbot: React.FC<MainChatbotProps> = ({
   onSendMessage,
   onGenerateInlineImage,
   onRegenerateResponse,
+  onEditAndResendMessage,
   onStopStreaming,
   onActivityChange,
   onSaveLibraryItem,
@@ -266,6 +272,15 @@ export const MainChatbot: React.FC<MainChatbotProps> = ({
     [conversations, activeConversationId]
   );
   const messages = activeConversation?.messages ?? [];
+  const [visibleWindowCount, setVisibleWindowCount] = useState(40);
+  useEffect(() => {
+    setVisibleWindowCount(40);
+  }, [activeConversationId]);
+  const hiddenMessageCount = Math.max(0, messages.length - visibleWindowCount);
+  const visibleMessages = useMemo(
+    () => (hiddenMessageCount > 0 ? messages.slice(hiddenMessageCount) : messages),
+    [messages, hiddenMessageCount]
+  );
 
   const activeProject = useMemo(
     () =>
@@ -287,6 +302,20 @@ export const MainChatbot: React.FC<MainChatbotProps> = ({
   const [deepThinking, setDeepThinking] = useState(false);
 
   const [cameraOpen, setCameraOpen] = useState(false);
+  const [permissionModal, setPermissionModal] = useState<{
+    open: boolean;
+    kind: PermissionKind;
+    deniedHelp?: boolean;
+    onAllowed: () => void;
+  } | null>(null);
+  const grantedPermsRef = useRef<Record<PermissionKind, boolean>>({
+    camera: false,
+    microphone: false,
+    screen: false,
+    files: false,
+  });
+  const failedFilesRef = useRef<Record<string, File>>({});
+
   const [shareTarget, setShareTarget] = useState<{
     text: string;
     roleLabel: string;
@@ -297,12 +326,18 @@ export const MainChatbot: React.FC<MainChatbotProps> = ({
   const [speakingId, setSpeakingId] = useState<string | null>(null);
   const [loadingTtsId, setLoadingTtsId] = useState<string | null>(null);
   const [playbackStatus, setPlaybackStatus] = useState<VoicePlaybackStatus>("idle");
+  const [speechProgress, setSpeechProgress] = useState<{
+    msgId: string;
+    ratio: number;
+    spokenSnippet: string;
+  } | null>(null);
   const [expandedThoughts, setExpandedThoughts] = useState<Record<string, boolean>>({});
+  const [editingMsgId, setEditingMsgId] = useState<string | null>(null);
+  const [showScrollBottom, setShowScrollBottom] = useState(false);
+  const [viewportHeight, setViewportHeight] = useState<number | null>(null);
 
-  // Dislike / Feedback detail form
+  // Dislike picker target message ID
   const [dislikeTargetId, setDislikeTargetId] = useState<string | null>(null);
-  const [dislikeReason, setDislikeReason] = useState<string>("Inaccurate");
-  const [dislikeDetails, setDislikeDetails] = useState<string>("");
 
   // Concurrent-Safe Voice Capture & Conversational Loop
   const [recording, setRecording] = useState(false);
@@ -315,6 +350,7 @@ export const MainChatbot: React.FC<MainChatbotProps> = ({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const plusMenuRef = useRef<HTMLDivElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const isNearBottomRef = useRef(true);
   const recognitionRef = useRef<SpeechRecognitionInstance | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
@@ -325,6 +361,27 @@ export const MainChatbot: React.FC<MainChatbotProps> = ({
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
 
   voiceLoopRef.current = voiceConversationMode;
+
+  const requestExplicitPermission = (
+    kind: PermissionKind,
+    onAllowed: () => void,
+    forcePrompt = false
+  ) => {
+    if (!forcePrompt && grantedPermsRef.current[kind]) {
+      onAllowed();
+      return;
+    }
+    setPermissionModal({
+      open: true,
+      kind,
+      deniedHelp: false,
+      onAllowed: () => {
+        grantedPermsRef.current[kind] = true;
+        setPermissionModal(null);
+        onAllowed();
+      },
+    });
+  };
 
   const refreshRoutedModels = async () => {
     try {
@@ -342,11 +399,55 @@ export const MainChatbot: React.FC<MainChatbotProps> = ({
     void refreshRoutedModels();
   }, [workspaceTab]);
 
+  // Adapt container height cleanly when mobile virtual keyboards open/close
+  useEffect(() => {
+    const vv = window.visualViewport;
+    if (!vv) return;
+    const syncViewport = () => {
+      const topBarHeight = 58;
+      if (vv.height < window.innerHeight - 80) {
+        setViewportHeight(Math.max(260, vv.height - topBarHeight));
+      } else {
+        setViewportHeight(null);
+      }
+    };
+    vv.addEventListener("resize", syncViewport);
+    vv.addEventListener("scroll", syncViewport);
+    return () => {
+      vv.removeEventListener("resize", syncViewport);
+      vv.removeEventListener("scroll", syncViewport);
+    };
+  }, []);
+
+  // Auto-resize composer height cleanly up to 140px
+  useEffect(() => {
+    const el = composerRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(140, Math.max(44, el.scrollHeight))}px`;
+  }, [input]);
+
+  // Always anchor to bottom when switching conversation/adding message
   useEffect(() => {
     if (scrollRef.current && workspaceTab === "chat") {
       scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+      isNearBottomRef.current = true;
+      setShowScrollBottom(false);
     }
   }, [messages.length, activeConversationId, workspaceTab]);
+
+  // Follow streaming output smoothly only while user remains near bottom
+  const lastMsgContentLen = messages[messages.length - 1]?.content?.length ?? 0;
+  useEffect(() => {
+    if (
+      isStreaming &&
+      isNearBottomRef.current &&
+      scrollRef.current &&
+      workspaceTab === "chat"
+    ) {
+      scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+    }
+  }, [isStreaming, lastMsgContentLen, workspaceTab]);
 
   useEffect(() => {
     const handleOutside = (e: MouseEvent) => {
@@ -361,18 +462,22 @@ export const MainChatbot: React.FC<MainChatbotProps> = ({
     return () => document.removeEventListener("mousedown", handleOutside);
   }, []);
 
-  const stopVoicePlayback = () => {
+  const micCancelledRef = useRef(false);
+
+  const stopVoicePlayback = useCallback(() => {
     voiceAudioController.stop(false);
     setSpeakingId(null);
     setLoadingTtsId(null);
     setPlaybackStatus("idle");
+    setSpeechProgress(null);
     onSpeechAmplitude(0);
     if (!isStreaming && !recording) {
       onActivityChange("idle");
     }
-  };
+  }, [isStreaming, recording, onSpeechAmplitude, onActivityChange]);
 
-  const stopActiveMicEngine = () => {
+  const stopActiveMicEngine = (cancelDiscard = false) => {
+    micCancelledRef.current = cancelDiscard;
     isStartingMicRef.current = false;
     if (recognitionRef.current) {
       const rec = recognitionRef.current;
@@ -407,12 +512,12 @@ export const MainChatbot: React.FC<MainChatbotProps> = ({
   useEffect(() => {
     return () => {
       voiceLoopRef.current = false;
-      stopActiveMicEngine();
+      stopActiveMicEngine(true);
       stopVoicePlayback();
     };
   }, []);
 
-  // Automatically speak completed AI replies when Voice Conversation Mode or Auto-Speak is active
+  // Automatically speak completed AI replies (skipping empty & error messages) when Voice Mode or Auto-Speak is active
   useEffect(() => {
     if ((!voiceConversationMode && !voiceSettings.autoSpeakReplies) || isStreaming) {
       return;
@@ -422,6 +527,7 @@ export const MainChatbot: React.FC<MainChatbotProps> = ({
       last &&
       last.role === "assistant" &&
       !last.isStreaming &&
+      !last.error &&
       last.content.trim() &&
       lastSpokenAssistantIdRef.current !== last.id
     ) {
@@ -459,7 +565,7 @@ export const MainChatbot: React.FC<MainChatbotProps> = ({
     [libraryItems]
   );
 
-  const handleCopy = async (id: string, text: string) => {
+  const handleCopy = useCallback(async (id: string, text: string) => {
     try {
       await navigator.clipboard.writeText(text);
       setCopiedId(id);
@@ -467,21 +573,44 @@ export const MainChatbot: React.FC<MainChatbotProps> = ({
     } catch {
       // Ignore clipboard failure
     }
-  };
+  }, []);
+
+  const handleCopyCode = useCallback(async (key: string, code: string) => {
+    try {
+      await navigator.clipboard.writeText(code);
+      setCopiedCodeKey(key);
+      setTimeout(() => setCopiedCodeKey((prev) => (prev === key ? null : prev)), 1500);
+    } catch {
+      // Ignore clipboard failure
+    }
+  }, []);
 
   const playSpeechForMessage = async (
     msg: ChatMessage,
     onDoneCallback?: () => void
   ) => {
     stopVoicePlayback();
+    if (msg.error) {
+      onDoneCallback?.();
+      return;
+    }
     const speakText = msg.content.trim();
     if (!speakText) {
       onDoneCallback?.();
       return;
     }
 
+    const cleanedPreview = speakText
+      .replace(/```[\s\S]*?```/g, " [code block] ")
+      .replace(/`([^`]+)`/g, "$1")
+      .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+      .replace(/[*_#>~]+/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+
     const profile = getActiveVoiceProfile(voiceSettings, msg.voiceIdentity);
     setLoadingTtsId(msg.id);
+    setSpeechProgress({ msgId: msg.id, ratio: 0, spokenSnippet: "" });
     onActivityChange("speaking");
 
     await voiceAudioController.play({
@@ -500,7 +629,18 @@ export const MainChatbot: React.FC<MainChatbotProps> = ({
         } else if (status === "idle") {
           setLoadingTtsId(null);
           setSpeakingId(null);
+          setSpeechProgress(null);
         }
+      },
+      onProgress: ({ ratio, spokenCharIndex }) => {
+        const end = Math.min(cleanedPreview.length, spokenCharIndex + 40);
+        const start = Math.max(0, end - 80);
+        const snippet = cleanedPreview.slice(start, Math.max(start, spokenCharIndex)).trim();
+        setSpeechProgress({
+          msgId: msg.id,
+          ratio,
+          spokenSnippet: snippet,
+        });
       },
       onAmplitude: onSpeechAmplitude,
       onError: (errMsg) => {
@@ -511,6 +651,7 @@ export const MainChatbot: React.FC<MainChatbotProps> = ({
         setSpeakingId(null);
         setLoadingTtsId(null);
         setPlaybackStatus("idle");
+        setSpeechProgress(null);
         onSpeechAmplitude(0);
         if (!isStreaming) onActivityChange("idle");
         onDoneCallback?.();
@@ -518,13 +659,22 @@ export const MainChatbot: React.FC<MainChatbotProps> = ({
     });
   };
 
-  const handleToggleVoicePlayback = async (msg: ChatMessage) => {
-    if (speakingId === msg.id || loadingTtsId === msg.id) {
-      stopVoicePlayback();
-      return;
-    }
-    await playSpeechForMessage(msg);
-  };
+  const playbackIdsRef = useRef({ speakingId, loadingTtsId });
+  playbackIdsRef.current = { speakingId, loadingTtsId };
+  const playSpeechRef = useRef(playSpeechForMessage);
+  playSpeechRef.current = playSpeechForMessage;
+
+  const handleToggleVoicePlayback = useCallback(
+    async (msg: ChatMessage) => {
+      const { speakingId: sId, loadingTtsId: lId } = playbackIdsRef.current;
+      if (sId === msg.id || lId === msg.id) {
+        stopVoicePlayback();
+        return;
+      }
+      await playSpeechRef.current(msg);
+    },
+    [stopVoicePlayback]
+  );
 
   const handleCaptureScreen = async () => {
     try {
@@ -573,12 +723,23 @@ export const MainChatbot: React.FC<MainChatbotProps> = ({
         createdAt: Date.now(),
       });
       setWorkspaceTab("chat");
-    } catch {
-      // Cancelled screen picker
+    } catch (err) {
+      const name = err instanceof Error ? err.name : "";
+      if (name === "NotAllowedError" || name === "PermissionDeniedError") {
+        setPermissionModal({
+          open: true,
+          kind: "screen",
+          deniedHelp: true,
+          onAllowed: () => {
+            setPermissionModal(null);
+            void handleCaptureScreen();
+          },
+        });
+      }
     }
   };
 
-  const handleShare = async (msg: ChatMessage) => {
+  const handleShare = useCallback(async (msg: ChatMessage) => {
     const roleLabel = msg.role === "user" ? "User" : "AETHER";
     if (navigator.share) {
       try {
@@ -592,114 +753,266 @@ export const MainChatbot: React.FC<MainChatbotProps> = ({
       }
     }
     setShareTarget({ text: msg.content, roleLabel });
+  }, []);
+
+  const handleToggleThought = useCallback((msgId: string) => {
+    setExpandedThoughts((prev) => ({
+      ...prev,
+      [msgId]: !prev[msgId],
+    }));
+  }, []);
+
+  const handleStartEdit = useCallback((msgId: string) => {
+    setEditingMsgId(msgId);
+  }, []);
+
+  const handleCancelEdit = useCallback(() => {
+    setEditingMsgId(null);
+  }, []);
+
+  const handleSaveEdit = useCallback(
+    (
+      msgId: string,
+      nextText: string,
+      options: { deepThinking: boolean; webSearch: boolean }
+    ) => {
+      setEditingMsgId(null);
+      onEditAndResendMessage(msgId, nextText, options);
+    },
+    [onEditAndResendMessage]
+  );
+
+  const handleToggleDislikePicker = useCallback((msgId: string) => {
+    setDislikeTargetId((prev) => (prev === msgId ? null : msgId));
+  }, []);
+
+  const handleCloseDislikePicker = useCallback(() => {
+    setDislikeTargetId(null);
+  }, []);
+
+  const handleOpenIntegrations = useCallback(() => {
+    setWorkspaceTab("integrations");
+  }, []);
+
+  const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024; // 20 MB
+
+  const detectAttachmentCategory = (
+    file: File
+  ): { kind: ChatAttachment["kind"]; mode: "base64" | "text"; valid: boolean; reason?: string } => {
+    const lower = file.name.toLowerCase();
+    const mime = (file.type || "").toLowerCase();
+
+    if (file.size > MAX_ATTACHMENT_BYTES) {
+      return {
+        kind: "file",
+        mode: "base64",
+        valid: false,
+        reason: `Exceeds 20 MB limit (${(file.size / (1024 * 1024)).toFixed(1)} MB)`,
+      };
+    }
+
+    if (
+      mime.startsWith("image/") ||
+      /\.(png|jpe?g|webp|gif|bmp|svg)$/.test(lower)
+    ) {
+      return { kind: "image", mode: "base64", valid: true };
+    }
+    if (
+      mime.startsWith("audio/") ||
+      /\.(mp3|wav|m4a|ogg|aac|flac|opus)$/.test(lower)
+    ) {
+      return { kind: "audio", mode: "base64", valid: true };
+    }
+    if (
+      mime.startsWith("video/") ||
+      /\.(mp4|webm|mov|mkv|avi|m4v)$/.test(lower)
+    ) {
+      return { kind: "video", mode: "base64", valid: true };
+    }
+    if (mime === "application/pdf" || lower.endsWith(".pdf")) {
+      return { kind: "file", mode: "base64", valid: true };
+    }
+    if (
+      mime.startsWith("text/") ||
+      mime === "application/json" ||
+      mime === "application/xml" ||
+      /\.(txt|md|csv|json|xml|yaml|yml|log|html?|css|js|ts|tsx|jsx|py|sql|sh)$/.test(lower)
+    ) {
+      return { kind: "file", mode: "text", valid: true };
+    }
+
+    return {
+      kind: "file",
+      mode: "text",
+      valid: false,
+      reason: "Unsupported format. Supported: Images, Audio, Video, PDF, and Text/Docs.",
+    };
   };
 
-  const handlePhotoFiles = async (fileList: FileList | null) => {
-    if (!fileList) return;
-    const next: ChatAttachment[] = [];
-    for (const file of Array.from(fileList)) {
-      if (!file.type.startsWith("image/")) continue;
-      const dataUrl = await new Promise<string>((resolve) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result ?? ""));
-        reader.readAsDataURL(file);
-      });
-      const id = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-      next.push({
+  const readSingleAttachmentFile = async (file: File, existingId?: string) => {
+    const id = existingId || `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const info = detectAttachmentCategory(file);
+
+    if (!info.valid) {
+      failedFilesRef.current[id] = file;
+      const errEntry: ChatAttachment = {
         id,
         name: file.name,
-        mimeType: file.type,
-        kind: "image",
-        previewUrl: dataUrl,
-        dataBase64: dataUrl.split(",")[1] ?? "",
+        mimeType: file.type || "application/octet-stream",
+        kind: info.kind,
         sizeBytes: file.size,
-      });
-      onSaveLibraryItem({
-        id: `lib-${id}`,
-        name: file.name,
-        kind: "image",
-        mimeType: file.type,
-        sizeBytes: file.size,
-        dataUrl,
-        source: "upload",
-        createdAt: Date.now(),
-      });
+        uploadStatus: "error",
+        uploadProgress: 0,
+        uploadError: info.reason || "Invalid file",
+      };
+      setAttachments((prev) =>
+        existingId ? prev.map((a) => (a.id === id ? errEntry : a)) : [...prev, errEntry]
+      );
+      return;
     }
-    setAttachments((prev) => [...prev, ...next]);
-  };
 
-  const handleGenericFiles = async (fileList: FileList | null) => {
-    if (!fileList) return;
-    const next: ChatAttachment[] = [];
-    for (const file of Array.from(fileList)) {
-      if (file.type.startsWith("image/")) {
-        await handlePhotoFiles({
-          0: file,
-          length: 1,
-          item: () => file,
-        } as unknown as FileList);
-        continue;
-      }
-      const id = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-      if (file.type === "application/pdf") {
-        const dataUrl = await new Promise<string>((resolve) => {
+    const pendingEntry: ChatAttachment = {
+      id,
+      name: file.name,
+      mimeType: file.type || (info.kind === "file" && file.name.endsWith(".pdf") ? "application/pdf" : "text/plain"),
+      kind: info.kind,
+      sizeBytes: file.size,
+      uploadStatus: "reading",
+      uploadProgress: 8,
+    };
+
+    setAttachments((prev) =>
+      existingId ? prev.map((a) => (a.id === id ? pendingEntry : a)) : [...prev, pendingEntry]
+    );
+
+    try {
+      if (info.mode === "base64") {
+        const dataUrl = await new Promise<string>((resolve, reject) => {
           const reader = new FileReader();
+          reader.onprogress = (ev) => {
+            if (ev.lengthComputable && ev.total > 0) {
+              const pct = Math.min(95, Math.round((ev.loaded / ev.total) * 100));
+              setAttachments((prev) =>
+                prev.map((a) => (a.id === id ? { ...a, uploadProgress: pct } : a))
+              );
+            }
+          };
           reader.onload = () => resolve(String(reader.result ?? ""));
+          reader.onerror = () => reject(new Error("Could not read media file."));
           reader.readAsDataURL(file);
         });
-        next.push({
+
+        const base64 = dataUrl.split(",")[1] ?? "";
+        const readyEntry: ChatAttachment = {
           id,
           name: file.name,
-          mimeType: "application/pdf",
-          kind: "file",
-          dataBase64: dataUrl.split(",")[1] ?? "",
+          mimeType: file.type || (info.kind === "image" ? "image/png" : info.kind === "audio" ? "audio/mpeg" : info.kind === "video" ? "video/mp4" : "application/pdf"),
+          kind: info.kind,
+          previewUrl: dataUrl,
+          dataBase64: base64,
           sizeBytes: file.size,
-        });
-        onSaveLibraryItem({
-          id: `lib-${id}`,
-          name: file.name,
-          kind: "document",
-          mimeType: "application/pdf",
-          sizeBytes: file.size,
-          dataUrl,
-          source: "upload",
-          createdAt: Date.now(),
-        });
+          uploadStatus: "ready",
+          uploadProgress: 100,
+        };
+        delete failedFilesRef.current[id];
+        setAttachments((prev) => prev.map((a) => (a.id === id ? readyEntry : a)));
+
+        if (info.kind === "image" || readyEntry.mimeType === "application/pdf") {
+          onSaveLibraryItem({
+            id: `lib-${id}`,
+            name: file.name,
+            kind: info.kind === "image" ? "image" : "document",
+            mimeType: readyEntry.mimeType,
+            sizeBytes: file.size,
+            dataUrl,
+            source: "upload",
+            createdAt: Date.now(),
+          });
+        }
       } else {
         const textContent = await file.text();
-        next.push({
+        const readyEntry: ChatAttachment = {
           id,
           name: file.name,
           mimeType: file.type || "text/plain",
           kind: "file",
           textContent,
           sizeBytes: file.size,
-        });
+          uploadStatus: "ready",
+          uploadProgress: 100,
+        };
+        delete failedFilesRef.current[id];
+        setAttachments((prev) => prev.map((a) => (a.id === id ? readyEntry : a)));
         onSaveLibraryItem({
           id: `lib-${id}`,
           name: file.name,
           kind: "document",
-          mimeType: file.type || "text/plain",
+          mimeType: readyEntry.mimeType,
           sizeBytes: file.size,
           textContent: textContent.slice(0, 120000),
           source: "upload",
           createdAt: Date.now(),
         });
       }
+    } catch (err) {
+      failedFilesRef.current[id] = file;
+      const errMsg = err instanceof Error ? err.message : "File read failed.";
+      setAttachments((prev) =>
+        prev.map((a) =>
+          a.id === id
+            ? {
+                ...a,
+                uploadStatus: "error",
+                uploadProgress: 0,
+                uploadError: errMsg,
+              }
+            : a
+        )
+      );
     }
-    setAttachments((prev) => [...prev, ...next]);
+  };
+
+  const handlePhotoFiles = async (fileList: FileList | null) => {
+    if (!fileList) return;
+    for (const file of Array.from(fileList)) {
+      if (!file.type.startsWith("image/") && !/\.(png|jpe?g|webp|gif)$/i.test(file.name)) {
+        continue;
+      }
+      await readSingleAttachmentFile(file);
+    }
+  };
+
+  const handleGenericFiles = async (fileList: FileList | null) => {
+    if (!fileList) return;
+    for (const file of Array.from(fileList)) {
+      await readSingleAttachmentFile(file);
+    }
+  };
+
+  const handleRetryAttachment = (attId: string) => {
+    const file = failedFilesRef.current[attId];
+    if (!file) return;
+    void readSingleAttachmentFile(file, attId);
   };
 
   const dispatchMessage = async (textToSend: string, atts: ChatAttachment[]) => {
     const trimmed = textToSend.trim();
     if ((!trimmed && atts.length === 0) || isStreaming) return;
 
-    const aerisCmd = atts.length === 0 ? parseAerisVoiceCommand(trimmed) : null;
-    if (aerisCmd && trimmed.split(/\s+/).length <= 5 && onAerisVoiceCommand) {
-      onAerisVoiceCommand(aerisCmd);
-      setVoiceBanner(`AERIS: Executed "${aerisCmd.replace(/_/g, " ")}"`);
-      setTimeout(() => setVoiceBanner(null), 2400);
-      return;
+    const classified = atts.length === 0 ? classifyVoiceCommand(trimmed) : null;
+    if (classified && trimmed.split(/\s+/).length <= 6) {
+      if (classified.kind === "spatial" && onAerisVoiceCommand) {
+        onAerisVoiceCommand(classified.command);
+        setVoiceBanner(`AERIS: Executed "${classified.command.replace(/_/g, " ")}"`);
+        setTimeout(() => setVoiceBanner(null), 2400);
+        return;
+      }
+      if (classified.kind === "app" && onAppVoiceCommand) {
+        onAppVoiceCommand(classified.command, trimmed);
+        setVoiceBanner(`Executed "${classified.command.replace(/_/g, " ")}"`);
+        setTimeout(() => setVoiceBanner(null), 2400);
+        return;
+      }
     }
 
     if (trimmed.toLowerCase().startsWith("/image ") && atts.length === 0) {
@@ -718,6 +1031,7 @@ export const MainChatbot: React.FC<MainChatbotProps> = ({
   };
 
   const startMediaRecorderFallback = (autoSubmitTranscript: boolean) => {
+    micCancelledRef.current = false;
     navigator.mediaDevices
       ?.getUserMedia({ audio: true })
       .then((stream) => {
@@ -730,31 +1044,51 @@ export const MainChatbot: React.FC<MainChatbotProps> = ({
         recorder.onstop = async () => {
           for (const t of stream.getTracks()) t.stop();
           mediaStreamRef.current = null;
+          if (micCancelledRef.current) {
+            micCancelledRef.current = false;
+            setRecording(false);
+            setMicPaused(false);
+            setVoiceBanner(null);
+            if (!isStreaming) onActivityChange("idle");
+            return;
+          }
           const blob = new Blob(chunks, {
             type: recorder.mimeType || "audio/webm",
           });
-          setVoiceBanner("Transcribing audio...");
+          setVoiceBanner("Transcribing audio (English / Hindi auto-detect)...");
           try {
             const dataUrl = await new Promise<string>((resolve) => {
               const reader = new FileReader();
               reader.onload = () => resolve(String(reader.result ?? ""));
               reader.readAsDataURL(blob);
             });
+            const profLang = voiceSettings.profiles[voiceSettings.activeVoice].language;
             const resp = await fetch("/api/transcribe", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({
                 audioBase64: dataUrl.split(",")[1] ?? "",
                 mimeType: blob.type || "audio/webm",
+                language: profLang,
               }),
             });
             if (resp.ok) {
               const data = (await resp.json()) as { text?: string };
               const spoken = data.text?.trim() ?? "";
               if (spoken) {
-                const aerisCmd = parseAerisVoiceCommand(spoken);
-                if (aerisCmd && spoken.split(/\s+/).length <= 5 && onAerisVoiceCommand) {
-                  onAerisVoiceCommand(aerisCmd);
+                const classified = classifyVoiceCommand(spoken);
+                if (classified && spoken.split(/\s+/).length <= 6) {
+                  if (classified.kind === "spatial" && onAerisVoiceCommand) {
+                    onAerisVoiceCommand(classified.command);
+                  } else if (classified.kind === "app" && onAppVoiceCommand) {
+                    onAppVoiceCommand(classified.command, spoken);
+                  } else if (autoSubmitTranscript) {
+                    await dispatchMessage(spoken, []);
+                  } else {
+                    setInput((prev) =>
+                      prev ? `${prev.replace(/\s+$/, "")} ${spoken}` : spoken
+                    );
+                  }
                 } else if (autoSubmitTranscript) {
                   await dispatchMessage(spoken, []);
                 } else {
@@ -763,26 +1097,38 @@ export const MainChatbot: React.FC<MainChatbotProps> = ({
                   );
                 }
               }
+            } else {
+              const errData = (await resp.json().catch(() => ({}))) as { error?: string };
+              setVoiceBanner(errData.error || "Transcription unavailable — type your message instead.");
+              setTimeout(() => setVoiceBanner(null), 3200);
+              return;
             }
           } finally {
             setRecording(false);
             setMicPaused(false);
-            setVoiceBanner(null);
             if (!isStreaming) onActivityChange("idle");
           }
+          setVoiceBanner(null);
         };
         mediaRecorderRef.current = recorder;
         recorder.start();
         setRecording(true);
         setMicPaused(false);
-        setVoiceBanner("Recording voice — tap Stop when done");
+        setVoiceBanner("Recording voice — tap Stop to transcribe or Cancel to discard");
         onActivityChange("listening");
       })
       .catch(() => {
         setVoiceConversationMode(false);
         setRecording(false);
-        setVoiceBanner("Microphone permission unavailable");
-        setTimeout(() => setVoiceBanner(null), 2600);
+        setPermissionModal({
+          open: true,
+          kind: "microphone",
+          deniedHelp: true,
+          onAllowed: () => {
+            setPermissionModal(null);
+            startSingleVoiceTurn(autoSubmitTranscript);
+          },
+        });
       })
       .finally(() => {
         isStartingMicRef.current = false;
@@ -795,6 +1141,7 @@ export const MainChatbot: React.FC<MainChatbotProps> = ({
     isStartingMicRef.current = true;
     stopVoicePlayback();
     stopActiveMicEngine();
+    micCancelledRef.current = false;
 
     const win = window as unknown as {
       SpeechRecognition?: new () => SpeechRecognitionInstance;
@@ -838,10 +1185,19 @@ export const MainChatbot: React.FC<MainChatbotProps> = ({
           } else {
             // Functional state append preserves any concurrent manual edits in <textarea>!
             if (cleanFinal) {
-              const aerisCmd = parseAerisVoiceCommand(cleanFinal);
-              if (aerisCmd && cleanFinal.split(/\s+/).length <= 5 && onAerisVoiceCommand) {
-                onAerisVoiceCommand(aerisCmd);
-                setVoiceBanner(`AERIS: ${aerisCmd.replace(/_/g, " ")}`);
+              const classified = classifyVoiceCommand(cleanFinal);
+              if (classified && cleanFinal.split(/\s+/).length <= 6) {
+                if (classified.kind === "spatial" && onAerisVoiceCommand) {
+                  onAerisVoiceCommand(classified.command);
+                  setVoiceBanner(`AERIS: ${classified.command.replace(/_/g, " ")}`);
+                } else if (classified.kind === "app" && onAppVoiceCommand) {
+                  onAppVoiceCommand(classified.command, cleanFinal);
+                  setVoiceBanner(`Command: ${classified.command.replace(/_/g, " ")}`);
+                } else {
+                  setInput((prev) =>
+                    prev ? `${prev.replace(/\s+$/, "")} ${cleanFinal}` : cleanFinal
+                  );
+                }
               } else {
                 setInput((prev) =>
                   prev ? `${prev.replace(/\s+$/, "")} ${cleanFinal}` : cleanFinal
@@ -866,13 +1222,15 @@ export const MainChatbot: React.FC<MainChatbotProps> = ({
         };
 
         rec.onend = () => {
+          const wasCancelled = micCancelledRef.current;
+          micCancelledRef.current = false;
           recognitionRef.current = null;
           setRecording(false);
           setMicPaused(false);
           setInterimTranscript("");
           setVoiceBanner(null);
           if (!isStreaming) onActivityChange("idle");
-          if (autoSubmitTranscript && autoTurnTranscript.trim()) {
+          if (!wasCancelled && autoSubmitTranscript && autoTurnTranscript.trim()) {
             void dispatchMessage(autoTurnTranscript.trim(), []);
           }
         };
@@ -903,7 +1261,9 @@ export const MainChatbot: React.FC<MainChatbotProps> = ({
       if (!isStreaming) onActivityChange("idle");
       return;
     }
-    startSingleVoiceTurn(voiceConversationMode);
+    requestExplicitPermission("microphone", () =>
+      startSingleVoiceTurn(voiceConversationMode)
+    );
   };
 
   const pauseOrResumeMic = () => {
@@ -923,21 +1283,28 @@ export const MainChatbot: React.FC<MainChatbotProps> = ({
       stopActiveMicEngine();
       stopVoicePlayback();
     } else {
-      setWorkspaceTab("chat");
-      setVoiceConversationMode(true);
-      startSingleVoiceTurn(true);
+      requestExplicitPermission("microphone", () => {
+        setWorkspaceTab("chat");
+        setVoiceConversationMode(true);
+        startSingleVoiceTurn(true);
+      });
     }
   };
 
   const submitMessage = () => {
     const trimmed = input.trim();
-    if ((!trimmed && attachments.length === 0) || isStreaming) return;
-    const atts = [...attachments];
+    const stillReading = attachments.some((a) => a.uploadStatus === "reading");
+    const readyAttachments = attachments.filter(
+      (a) => a.uploadStatus !== "error" && a.uploadStatus !== "reading"
+    );
+    if (stillReading || (!trimmed && readyAttachments.length === 0) || isStreaming) {
+      return;
+    }
     setInput("");
     setInterimTranscript("");
     setAttachments([]);
     setPlusOpen(false);
-    void dispatchMessage(trimmed, atts);
+    void dispatchMessage(trimmed, readyAttachments);
   };
 
   const connectedModelsList = useMemo(
@@ -946,7 +1313,10 @@ export const MainChatbot: React.FC<MainChatbotProps> = ({
   );
 
   return (
-    <div className="flex h-[calc(100vh-61px)] w-full overflow-hidden bg-black text-neutral-100">
+    <div
+      style={viewportHeight ? { height: `${viewportHeight}px` } : undefined}
+      className="flex h-[calc(100dvh-58px)] w-full overflow-hidden bg-black text-neutral-100"
+    >
       {/* Clean Monochrome Sidebar */}
       <aside
         className={`${
@@ -983,6 +1353,8 @@ export const MainChatbot: React.FC<MainChatbotProps> = ({
           {(
             [
               { id: "chat", label: "Chat", icon: MessageSquare },
+              { id: "ide", label: "MASTER IDE", icon: Code2 },
+              { id: "intelligence", label: "Intelligence Lab", icon: Sparkles },
               { id: "images", label: "Images", icon: Wand2 },
               {
                 id: "library",
@@ -1138,19 +1510,23 @@ export const MainChatbot: React.FC<MainChatbotProps> = ({
       {/* Main Content Area */}
       <div className="flex flex-1 flex-col min-w-0 overflow-hidden bg-black">
         {/* Clean Minimal Monochrome Subheader */}
-        <div className="flex items-center justify-between gap-2 border-b border-neutral-800 bg-[#09090b] px-3 sm:px-5 py-2.5">
-          <div className="flex items-center gap-2.5 min-w-0">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-neutral-800 bg-[#09090b] px-3 sm:px-5 py-2.5">
+          <div className="flex items-center gap-2.5 min-w-0 w-full sm:w-auto sm:flex-1">
             <button
               type="button"
               onClick={() => setSidebarOpen(true)}
               aria-label="Open sidebar"
-              className="md:hidden min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl border border-neutral-800 bg-black text-neutral-200 hover:text-white cursor-pointer"
+              className="md:hidden shrink-0 min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl border border-neutral-800 bg-black text-neutral-200 hover:text-white cursor-pointer"
             >
               <PanelLeft className="h-4 w-4" />
             </button>
             <h1 className="font-display text-sm sm:text-base font-semibold text-white truncate">
               {workspaceTab === "chat"
-                ? activeConversation?.title ?? "New Conversation"
+                ? activeConversation?.title ?? "AERIS"
+                : workspaceTab === "ide"
+                ? "MASTER IDE 1.0"
+                : workspaceTab === "intelligence"
+                ? "Intelligence Lab"
                 : workspaceTab === "images"
                 ? "Images"
                 : workspaceTab === "library"
@@ -1165,15 +1541,9 @@ export const MainChatbot: React.FC<MainChatbotProps> = ({
                 ? "Workspace Hub"
                 : "Plugins & APIs"}
             </h1>
-            {workspaceTab === "chat" && activeProject && (
-              <span className="hidden lg:inline-flex items-center gap-1 rounded-md border border-neutral-700 bg-neutral-900 px-2 py-0.5 text-[11px] text-neutral-200 shrink-0">
-                <FolderKanban className="h-3 w-3" />
-                <span>{activeProject.name}</span>
-              </span>
-            )}
           </div>
 
-          <div className="flex items-center gap-1.5 shrink-0">
+          <div className="flex flex-wrap items-center gap-1.5 max-w-full">
             {/* Quick Model Router Picker */}
             {workspaceTab === "chat" && (
               <select
@@ -1202,7 +1572,11 @@ export const MainChatbot: React.FC<MainChatbotProps> = ({
                 }}
                 className="hidden sm:block max-w-[175px] min-h-[36px] rounded-xl border border-neutral-800 bg-black px-2.5 py-1 text-[11px] font-medium text-neutral-200 focus:border-neutral-600 focus:outline-none cursor-pointer"
               >
-                <option value="auto">Auto Router</option>
+                <option value="auto">
+                  {connectedModelsList.length > 0
+                    ? `Auto (${connectedModelsList.length} connected)`
+                    : "Auto (No AI Key Connected)"}
+                </option>
                 {connectedModelsList.map((m) => (
                   <option
                     key={`${m.provider}-${m.model}`}
@@ -1214,37 +1588,10 @@ export const MainChatbot: React.FC<MainChatbotProps> = ({
               </select>
             )}
 
-            {/* Dual Voice Identity Switcher: AIRA (AERIS) / ATLAS (CORE) */}
-            <div className="hidden sm:inline-flex items-center rounded-xl border border-neutral-800 bg-black p-0.5 text-[11px]">
-              <button
-                type="button"
-                onClick={() =>
-                  onUpdateVoiceSettings({ ...voiceSettings, activeVoice: "aira" })
-                }
-                className={`rounded-lg px-2.5 py-1 font-medium cursor-pointer transition-colors ${
-                  voiceSettings.activeVoice === "aira"
-                    ? "bg-white text-black"
-                    : "text-neutral-400 hover:text-white"
-                }`}
-                title="AIRA – AERIS Female Voice"
-              >
-                AIRA
-              </button>
-              <button
-                type="button"
-                onClick={() =>
-                  onUpdateVoiceSettings({ ...voiceSettings, activeVoice: "atlas" })
-                }
-                className={`rounded-lg px-2.5 py-1 font-medium cursor-pointer transition-colors ${
-                  voiceSettings.activeVoice === "atlas"
-                    ? "bg-white text-black"
-                    : "text-neutral-400 hover:text-white"
-                }`}
-                title="ATLAS – AETHER Core Male Voice"
-              >
-                ATLAS
-              </button>
-            </div>
+            {/* Clean Unified AERIS Header Badge */}
+            <span className="hidden sm:inline-flex items-center px-2 py-1 text-[11px] font-display font-semibold tracking-wider text-neutral-300">
+              AERIS
+            </span>
 
             {speakingId && (
               <>
@@ -1305,21 +1652,50 @@ export const MainChatbot: React.FC<MainChatbotProps> = ({
               <Sliders className="h-3.5 w-3.5" />
             </button>
 
-            <button
-              type="button"
-              onClick={toggleVoiceConversation}
-              aria-label="Toggle voice conversation mode"
-              className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+            <select
+              aria-label="Voice Conversation Mode"
+              value={
                 voiceConversationMode
+                  ? "hands_free"
+                  : voiceSettings.autoSpeakReplies
+                  ? "auto_speak"
+                  : "text"
+              }
+              onChange={(e) => {
+                const modeVal = e.target.value;
+                if (modeVal === "hands_free") {
+                  if (!voiceConversationMode) toggleVoiceConversation();
+                } else if (modeVal === "auto_speak") {
+                  if (voiceConversationMode) {
+                    setVoiceConversationMode(false);
+                    stopActiveMicEngine(true);
+                  }
+                  if (!voiceSettings.autoSpeakReplies) {
+                    onUpdateVoiceSettings({ ...voiceSettings, autoSpeakReplies: true });
+                  }
+                } else {
+                  if (voiceConversationMode) {
+                    setVoiceConversationMode(false);
+                    stopActiveMicEngine(true);
+                    stopVoicePlayback();
+                  }
+                  if (voiceSettings.autoSpeakReplies) {
+                    onUpdateVoiceSettings({ ...voiceSettings, autoSpeakReplies: false });
+                  }
+                }
+              }}
+              className={`min-h-[36px] max-w-[140px] sm:max-w-none rounded-xl border px-2.5 py-1 text-[11px] font-medium focus:outline-none cursor-pointer ${
+                voiceConversationMode
+                  ? "border-sky-400 bg-sky-500/20 text-sky-200"
+                  : voiceSettings.autoSpeakReplies
                   ? "border-white bg-white text-black"
-                  : "border-neutral-800 bg-black text-neutral-300 hover:border-neutral-600 hover:text-white"
+                  : "border-neutral-800 bg-black text-neutral-300"
               }`}
             >
-              <AudioLines className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">
-                {voiceConversationMode ? "Voice On" : "Voice"}
-              </span>
-            </button>
+              <option value="text">Text + Tap Voice</option>
+              <option value="auto_speak">Auto-Speak Replies</option>
+              <option value="hands_free">Hands-Free Voice Loop</option>
+            </select>
           </div>
         </div>
 
@@ -1426,11 +1802,25 @@ export const MainChatbot: React.FC<MainChatbotProps> = ({
               libraryItems={libraryItems}
               onDeleteLibraryItem={onDeleteLibraryItem}
               chatProjects={chatProjects}
-              workspaceProjects={workspaceProjects}
               voiceSettings={voiceSettings}
               tasks={tasks}
               onClearTasks={onClearTasks}
               onRestoreBackup={onRestoreBackup}
+            />
+          </Suspense>
+        )}
+
+        {workspaceTab === "intelligence" && (
+          <Suspense fallback={<TabLoader />}>
+            <IntelligenceLabView
+              activeCompanion={activeCompanion}
+              workflows={workflows}
+              memoryPrefs={memoryPrefs}
+              onSendPromptToChat={(promptText) => {
+                setWorkspaceTab("chat");
+                setInput(promptText);
+              }}
+              onOpenIntegrations={() => setWorkspaceTab("integrations")}
             />
           </Suspense>
         )}
@@ -1441,7 +1831,6 @@ export const MainChatbot: React.FC<MainChatbotProps> = ({
               libraryItems={libraryItems}
               chatProjects={chatProjects}
               conversations={conversations}
-              workspaceProjects={workspaceProjects}
               memoryPrefs={memoryPrefs}
               voiceSettings={voiceSettings}
               workflows={workflows}
@@ -1451,7 +1840,11 @@ export const MainChatbot: React.FC<MainChatbotProps> = ({
               onAddTask={onAddTask}
               onToggleTaskStatus={onToggleTaskStatus}
               onDeleteTask={onDeleteTask}
-              onCaptureScreenToChat={handleCaptureScreen}
+              onCaptureScreenToChat={async () =>
+                requestExplicitPermission("screen", () => {
+                  void handleCaptureScreen();
+                })
+              }
               onSendKnowledgeToChat={(promptText) => {
                 setWorkspaceTab("chat");
                 setInput(promptText);
@@ -1464,6 +1857,19 @@ export const MainChatbot: React.FC<MainChatbotProps> = ({
               onRestoreBackup={onRestoreBackup}
               onOpenVoiceSettings={onOpenVoiceSettings}
               onOpenIntegrations={() => setWorkspaceTab("integrations")}
+              onOpenIntelligenceLab={() => setWorkspaceTab("intelligence")}
+              onOpenMasterIde={() => setWorkspaceTab("ide")}
+            />
+          </Suspense>
+        )}
+
+        {workspaceTab === "ide" && (
+          <Suspense fallback={<TabLoader />}>
+            <MasterIdeView
+              onAskCodingAgent={(promptText) => {
+                setWorkspaceTab("chat");
+                setInput(promptText);
+              }}
             />
           </Suspense>
         )}
@@ -1471,460 +1877,132 @@ export const MainChatbot: React.FC<MainChatbotProps> = ({
         {/* Monochrome Black & White Chat View */}
         {workspaceTab === "chat" && (
           <>
-            <div
-              ref={scrollRef}
-              className="flex-1 overflow-y-auto px-3.5 py-5 sm:px-8 space-y-6 bg-black"
-            >
-              {messages.length === 0 ? (
-                <div className="flex h-full flex-col items-center justify-center text-center max-w-lg mx-auto px-4">
-                  <h2 className="font-display text-2xl sm:text-3xl font-semibold text-white tracking-tight">
-                    How can I help you today?
-                  </h2>
-                  <p className="mt-2 text-xs text-neutral-500">
-                    Ask anything, attach images or files, or speak commands naturally.
-                  </p>
-                </div>
-              ) : (
-                <div className="mx-auto max-w-3xl space-y-6">
-                  {messages.map((msg) => {
-                    const isUser = msg.role === "user";
-                    const isSpeakingThis = speakingId === msg.id;
-                    const isLoadingTtsThis = loadingTtsId === msg.id;
-                    const isCopied = copiedId === msg.id;
-                    const thoughtOpen = Boolean(expandedThoughts[msg.id]);
-
-                    return (
-                      <article
-                        key={msg.id}
-                        className={`aether-fade-in flex flex-col ${
-                          isUser ? "items-end" : "items-start"
-                        }`}
-                      >
-                        <div
-                          className={`max-w-[95%] sm:max-w-[85%] rounded-2xl px-4 py-3.5 ${
-                            isUser
-                              ? "bg-[#262626] border border-neutral-700 text-white"
-                              : "bg-[#121215] border border-neutral-800 text-neutral-100"
-                          }`}
+            <div className="relative flex-1 overflow-hidden">
+              <div
+                ref={scrollRef}
+                onScroll={(e) => {
+                  const el = e.currentTarget;
+                  const distFromBottom =
+                    el.scrollHeight - el.scrollTop - el.clientHeight;
+                  isNearBottomRef.current = distFromBottom < 180;
+                  setShowScrollBottom(distFromBottom > 140);
+                }}
+                className="h-full overflow-y-auto px-3.5 py-5 sm:px-8 space-y-6 bg-black"
+              >
+                {messages.length === 0 ? (
+                  <div className="flex h-full flex-col items-center justify-center text-center max-w-lg mx-auto px-4">
+                    <AetherLogo className="mb-4 h-11 w-11" animated />
+                    <h2 className="font-display text-2xl sm:text-3xl font-semibold text-white tracking-tight">
+                      Hey, I&apos;m AERIS.
+                    </h2>
+                    <p className="mt-2 text-xs text-neutral-400 leading-relaxed">
+                      {connectedModelsList.length > 0
+                        ? "Unified intelligence ready — talk naturally in English, Hindi, or Hinglish, or attach images, documents, audio, and video."
+                        : "Connect an AI model in Plugins & APIs for full conversational intelligence, voice, and multimodal reasoning."}
+                    </p>
+                    {connectedModelsList.length === 0 && (
+                      <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setWorkspaceTab("integrations")}
+                          className="inline-flex min-h-[40px] items-center gap-2 rounded-xl border border-neutral-700 bg-neutral-950 px-4 py-2 text-xs font-medium text-white hover:border-neutral-500 cursor-pointer"
                         >
-                          {msg.attachments && msg.attachments.length > 0 && (
-                            <div className="mb-3 flex flex-wrap gap-2">
-                              {msg.attachments.map((att) =>
-                                att.kind === "image" && att.previewUrl ? (
-                                  <img
-                                    key={att.id}
-                                    src={att.previewUrl}
-                                    alt={att.name}
-                                    className="h-32 w-32 rounded-xl object-cover border border-neutral-700"
-                                  />
-                                ) : (
-                                  <div
-                                    key={att.id}
-                                    className="inline-flex items-center gap-1.5 rounded-lg border border-neutral-700 bg-black px-2.5 py-1.5 text-xs text-neutral-200"
-                                  >
-                                    <FileText className="h-3.5 w-3.5 text-neutral-400" />
-                                    <span className="max-w-[180px] truncate">
-                                      {att.name}
-                                    </span>
-                                  </div>
-                                )
-                              )}
-                            </div>
-                          )}
+                          <Plug className="h-3.5 w-3.5" />
+                          <span>Connect AI Model Provider</span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <div className="mx-auto max-w-3xl space-y-6">
+                    {hiddenMessageCount > 0 && (
+                      <div className="flex justify-center">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setVisibleWindowCount((prev) => prev + 40)
+                          }
+                          className="rounded-xl border border-neutral-800 bg-[#0d0d0f] px-3.5 py-1.5 text-xs font-medium text-neutral-300 hover:border-neutral-600 hover:text-white cursor-pointer font-mono tabular-nums"
+                        >
+                          Show earlier messages ({hiddenMessageCount} remaining)
+                        </button>
+                      </div>
+                    )}
+                    {visibleMessages.map((msg) => (
+                      <ChatMessageRow
+                        key={msg.id}
+                        msg={msg}
+                        activeCompanion={activeCompanion}
+                        isConversationStreaming={isStreaming}
+                        deepThinking={deepThinking}
+                        isSpeakingThis={speakingId === msg.id}
+                        isLoadingTtsThis={loadingTtsId === msg.id}
+                        playbackStatus={speakingId === msg.id ? playbackStatus : "idle"}
+                        speechProgress={
+                          speechProgress?.msgId === msg.id ? speechProgress : null
+                        }
+                        isCopied={copiedId === msg.id}
+                        thoughtOpen={Boolean(expandedThoughts[msg.id])}
+                        isEditing={editingMsgId === msg.id}
+                        dislikeOpen={dislikeTargetId === msg.id}
+                        copiedCodeKey={
+                          copiedCodeKey && copiedCodeKey.startsWith(`${msg.id}-`)
+                            ? copiedCodeKey
+                            : null
+                        }
+                        onToggleThought={handleToggleThought}
+                        onCopy={handleCopy}
+                        onCopyCode={handleCopyCode}
+                        onToggleVoicePlayback={handleToggleVoicePlayback}
+                        onStopVoicePlayback={stopVoicePlayback}
+                        onShare={handleShare}
+                        onRateMessage={onRateMessage}
+                        onReportMessage={onReportMessage}
+                        onRegenerateResponse={onRegenerateResponse}
+                        onStartEdit={handleStartEdit}
+                        onCancelEdit={handleCancelEdit}
+                        onSaveEdit={handleSaveEdit}
+                        onToggleDislikePicker={handleToggleDislikePicker}
+                        onCloseDislikePicker={handleCloseDislikePicker}
+                        onOpenIntegrations={handleOpenIntegrations}
+                      />
+                    ))}
+                  </div>
+              )}
+              </div>
 
-                          {msg.generatedImages &&
-                            msg.generatedImages.length > 0 && (
-                              <div className="mb-3 space-y-2">
-                                {msg.generatedImages.map((img) => (
-                                  <div
-                                    key={img.id}
-                                    className="overflow-hidden rounded-xl border border-neutral-700 bg-black"
-                                  >
-                                    <img
-                                      src={img.dataUrl}
-                                      alt={img.prompt}
-                                      className="max-h-96 w-full object-contain"
-                                    />
-                                  </div>
-                                ))}
-                              </div>
-                            )}
-
-                          {msg.thoughtSummary && (
-                            <div className="mb-3 rounded-xl border border-neutral-800 bg-black">
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setExpandedThoughts((prev) => ({
-                                    ...prev,
-                                    [msg.id]: !prev[msg.id],
-                                  }))
-                                }
-                                className="flex w-full min-h-[36px] items-center justify-between px-3 py-2 text-xs font-medium text-neutral-300 cursor-pointer"
-                              >
-                                <span className="inline-flex items-center gap-1.5">
-                                  <Brain className="h-3.5 w-3.5" />
-                                  <span>Reasoning Trace</span>
-                                </span>
-                                {thoughtOpen ? (
-                                  <ChevronUp className="h-3.5 w-3.5" />
-                                ) : (
-                                  <ChevronDown className="h-3.5 w-3.5" />
-                                )}
-                              </button>
-                              {thoughtOpen && (
-                                <div className="border-t border-neutral-800 px-3 py-2 text-xs text-neutral-400 whitespace-pre-wrap">
-                                  {msg.thoughtSummary}
-                                </div>
-                              )}
-                            </div>
-                          )}
-
-                          {msg.error ? (
-                            <p className="text-sm text-rose-300">{msg.error}</p>
-                          ) : isUser ? (
-                            <p className="text-sm leading-relaxed whitespace-pre-wrap text-white">
-                              {msg.content}
-                            </p>
-                          ) : (
-                            <div className="aether-prose aether-prose-mono">
-                              {msg.content ? (
-                                <ReactMarkdown
-                                  remarkPlugins={[remarkGfm]}
-                                  components={{
-                                    pre({ children }) {
-                                      return <>{children}</>;
-                                    },
-                                    code({ className, children, ...props }) {
-                                      const match = /language-(\w+)/.exec(
-                                        className || ""
-                                      );
-                                      const codeText = String(children).replace(
-                                        /\n$/,
-                                        ""
-                                      );
-                                      const isBlock =
-                                        Boolean(match) ||
-                                        codeText.includes("\n");
-                                      if (!isBlock) {
-                                        return (
-                                          <code className={className} {...props}>
-                                            {children}
-                                          </code>
-                                        );
-                                      }
-                                      const lang = match?.[1] ?? "code";
-                                      const key = `${msg.id}-${codeText.slice(0, 24)}`;
-                                      return (
-                                        <div className="my-3 overflow-hidden rounded-xl border border-neutral-800 bg-black">
-                                          <div className="flex items-center justify-between border-b border-neutral-800 bg-[#0d0d0f] px-3 py-1.5 text-[11px] text-neutral-400">
-                                            <span className="font-mono">
-                                              {lang}
-                                            </span>
-                                            <button
-                                              type="button"
-                                              aria-label="Copy code block"
-                                              onClick={async () => {
-                                                await navigator.clipboard.writeText(
-                                                  codeText
-                                                );
-                                                setCopiedCodeKey(key);
-                                                setTimeout(
-                                                  () => setCopiedCodeKey(null),
-                                                  1500
-                                                );
-                                              }}
-                                              className="inline-flex items-center gap-1 text-neutral-300 hover:text-white cursor-pointer"
-                                            >
-                                              {copiedCodeKey === key ? (
-                                                <Check className="h-3.5 w-3.5 text-emerald-400" />
-                                              ) : (
-                                                <Copy className="h-3.5 w-3.5" />
-                                              )}
-                                            </button>
-                                          </div>
-                                          <pre className="!m-0 !border-0 !rounded-none p-3.5 overflow-x-auto">
-                                            <code
-                                              className={className}
-                                              {...props}
-                                            >
-                                              {codeText}
-                                            </code>
-                                          </pre>
-                                        </div>
-                                      );
-                                    },
-                                  }}
-                                >
-                                  {msg.content}
-                                </ReactMarkdown>
-                              ) : msg.isStreaming ? (
-                                <span className="inline-flex items-center gap-2 text-sm text-neutral-400">
-                                  <Loader2 className="h-4 w-4 animate-spin text-white" />
-                                  <span>Thinking...</span>
-                                </span>
-                              ) : null}
-                            </div>
-                          )}
-
-                          {/* Source Conflict Notice */}
-                          {msg.conflictNotes && msg.conflictNotes.length > 0 && !msg.isStreaming && (
-                            <div className="mt-3 rounded-xl border border-neutral-700 bg-black px-3 py-2 text-[11px] text-neutral-300 space-y-1">
-                              <div className="flex items-center gap-1.5 font-medium text-white">
-                                <AlertTriangle className="h-3.5 w-3.5 text-amber-400" />
-                                <span>Source Comparison Notice</span>
-                              </div>
-                              {msg.conflictNotes.map((note, idx) => (
-                                <p key={idx} className="text-neutral-400">
-                                  {note}
-                                </p>
-                              ))}
-                            </div>
-                          )}
-
-                          {/* Search Error with Retry */}
-                          {msg.searchError && !msg.isStreaming && (
-                            <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-neutral-700 bg-black px-3 py-2 text-xs text-neutral-200">
-                              <span>{msg.searchError}</span>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  onRegenerateResponse(msg.id, {
-                                    deepThinking,
-                                    webSearch: true,
-                                    forceWebSearch: true,
-                                  })
-                                }
-                                className="inline-flex items-center gap-1 rounded-lg bg-white px-2.5 py-1 text-[11px] font-semibold text-black hover:bg-neutral-200 cursor-pointer"
-                              >
-                                <RotateCw className="h-3 w-3" />
-                                <span>Retry Search</span>
-                              </button>
-                            </div>
-                          )}
-
-                          {/* Verified Web Sources */}
-                          {msg.sources && msg.sources.length > 0 && (
-                            <div className="mt-3 border-t border-neutral-800 pt-2.5 flex flex-wrap gap-2">
-                              {msg.sources.map((src) => (
-                                <a
-                                  key={src.uri}
-                                  href={src.uri}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  className="inline-flex items-center gap-1 rounded-lg border border-neutral-800 bg-black px-2.5 py-1 text-xs text-neutral-300 hover:border-neutral-600 hover:text-white max-w-[260px]"
-                                >
-                                  <span className="truncate">{src.title}</span>
-                                  <ExternalLink className="h-3 w-3 shrink-0" />
-                                </a>
-                              ))}
-                            </div>
-                          )}
-
-                          {!isUser && !msg.isStreaming && (msg.activeProviderName || msg.activeModel) && (
-                            <div className="mt-2 text-[10px] font-mono text-neutral-500">
-                              {msg.activeProviderName ?? ""}
-                              {msg.activeModel ? ` · ${msg.activeModel}` : ""}
-                            </div>
-                          )}
-                        </div>
-
-                        {/* Monochrome Touch-Friendly Action Bar */}
-                        {!msg.isStreaming && (msg.content.trim() || msg.error) && (
-                          <div className="mt-1.5 flex flex-wrap items-center gap-1">
-                            {msg.content.trim() && (
-                              <>
-                                <button
-                                  type="button"
-                                  title={isCopied ? "Copied" : "Copy"}
-                                  aria-label={isCopied ? "Copied" : "Copy message"}
-                                  onClick={() => handleCopy(msg.id, msg.content)}
-                                  className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg p-1.5 text-neutral-400 hover:bg-neutral-900 hover:text-white transition-colors cursor-pointer"
-                                >
-                                  {isCopied ? (
-                                    <Check className="h-3.5 w-3.5 text-emerald-400" />
-                                  ) : (
-                                    <Copy className="h-3.5 w-3.5" />
-                                  )}
-                                </button>
-
-                                <button
-                                  type="button"
-                                  title={
-                                    isSpeakingThis ? "Stop playback" : "Read aloud"
-                                  }
-                                  aria-label={
-                                    isSpeakingThis ? "Stop playback" : "Read message aloud"
-                                  }
-                                  onClick={() => handleToggleVoicePlayback(msg)}
-                                  className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg p-1.5 text-neutral-400 hover:bg-neutral-900 hover:text-white transition-colors cursor-pointer"
-                                >
-                                  {isLoadingTtsThis ? (
-                                    <Loader2 className="h-3.5 w-3.5 animate-spin text-white" />
-                                  ) : isSpeakingThis ? (
-                                    <VolumeX className="h-3.5 w-3.5 text-white" />
-                                  ) : (
-                                    <Volume2 className="h-3.5 w-3.5" />
-                                  )}
-                                </button>
-
-                                <button
-                                  type="button"
-                                  title="Share"
-                                  aria-label="Share message"
-                                  onClick={() => handleShare(msg)}
-                                  className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg p-1.5 text-neutral-400 hover:bg-neutral-900 hover:text-white transition-colors cursor-pointer"
-                                >
-                                  <Share2 className="h-3.5 w-3.5" />
-                                </button>
-                              </>
-                            )}
-
-                            {!isUser && (
-                              <>
-                                <button
-                                  type="button"
-                                  title="Like response"
-                                  aria-label="Like response"
-                                  onClick={() => {
-                                    setDislikeTargetId(null);
-                                    onRateMessage(msg.id, "like");
-                                  }}
-                                  className={`min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg p-1.5 transition-colors cursor-pointer ${
-                                    msg.feedback === "like"
-                                      ? "bg-neutral-800 text-white"
-                                      : "text-neutral-400 hover:bg-neutral-900 hover:text-white"
-                                  }`}
-                                >
-                                  <ThumbsUp className="h-3.5 w-3.5" />
-                                </button>
-
-                                <button
-                                  type="button"
-                                  title="Dislike response"
-                                  aria-label="Dislike response"
-                                  onClick={() => {
-                                    setDislikeTargetId((prev) =>
-                                      prev === msg.id ? null : msg.id
-                                    );
-                                    setDislikeDetails("");
-                                  }}
-                                  className={`min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg p-1.5 transition-colors cursor-pointer ${
-                                    msg.feedback === "dislike"
-                                      ? "bg-neutral-800 text-amber-300"
-                                      : "text-neutral-400 hover:bg-neutral-900 hover:text-white"
-                                  }`}
-                                >
-                                  <ThumbsDown className="h-3.5 w-3.5" />
-                                </button>
-
-                                <button
-                                  type="button"
-                                  title="Regenerate"
-                                  aria-label="Regenerate response"
-                                  onClick={() =>
-                                    onRegenerateResponse(msg.id, {
-                                      deepThinking,
-                                      webSearch: true,
-                                    })
-                                  }
-                                  className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg p-1.5 text-neutral-400 hover:bg-neutral-900 hover:text-white transition-colors cursor-pointer"
-                                >
-                                  <RotateCw className="h-3.5 w-3.5" />
-                                </button>
-
-                                <button
-                                  type="button"
-                                  title={msg.reported ? "Reported" : "Report response"}
-                                  aria-label="Report response"
-                                  onClick={() =>
-                                    onReportMessage(msg.id, "Reported by user")
-                                  }
-                                  className={`min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg p-1.5 transition-colors cursor-pointer ${
-                                    msg.reported
-                                      ? "bg-neutral-800 text-rose-400"
-                                      : "text-neutral-400 hover:bg-neutral-900 hover:text-rose-400"
-                                  }`}
-                                >
-                                  <Flag className="h-3.5 w-3.5" />
-                                </button>
-                              </>
-                            )}
-                          </div>
-                        )}
-
-                        {/* Inline Dislike Reason Feedback Picker */}
-                        {dislikeTargetId === msg.id && (
-                          <div className="mt-2 w-full max-w-md rounded-2xl border border-neutral-800 bg-[#0d0d0f] p-3 text-xs space-y-2.5">
-                            <div className="font-medium text-white">
-                              What could be improved?
-                            </div>
-                            <div className="flex flex-wrap gap-1.5">
-                              {DISLIKE_REASONS.map((reason) => (
-                                <button
-                                  key={reason}
-                                  type="button"
-                                  onClick={() => setDislikeReason(reason)}
-                                  className={`rounded-lg border px-2.5 py-1 text-[11px] cursor-pointer ${
-                                    dislikeReason === reason
-                                      ? "border-white bg-white text-black font-semibold"
-                                      : "border-neutral-800 bg-black text-neutral-300"
-                                  }`}
-                                >
-                                  {reason}
-                                </button>
-                              ))}
-                            </div>
-                            <input
-                              type="text"
-                              value={dislikeDetails}
-                              onChange={(e) => setDislikeDetails(e.target.value)}
-                              placeholder="Optional note (guides future response style)..."
-                              className="w-full min-h-[36px] rounded-xl border border-neutral-800 bg-black px-2.5 py-1.5 text-xs text-white focus:border-neutral-600 focus:outline-none"
-                            />
-                            <div className="flex justify-end gap-2">
-                              <button
-                                type="button"
-                                onClick={() => setDislikeTargetId(null)}
-                                className="rounded-lg border border-neutral-800 px-2.5 py-1 text-[11px] text-neutral-400 cursor-pointer"
-                              >
-                                Cancel
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  onRateMessage(
-                                    msg.id,
-                                    "dislike",
-                                    dislikeReason,
-                                    dislikeDetails.trim() || undefined
-                                  );
-                                  setDislikeTargetId(null);
-                                  setDislikeDetails("");
-                                }}
-                                className="rounded-lg bg-white px-3 py-1 text-[11px] font-semibold text-black hover:bg-neutral-200 cursor-pointer"
-                              >
-                                Submit Feedback
-                              </button>
-                            </div>
-                          </div>
-                        )}
-                      </article>
-                    );
-                  })}
-                </div>
+              {showScrollBottom && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (scrollRef.current) {
+                      scrollRef.current.scrollTo({
+                        top: scrollRef.current.scrollHeight,
+                        behavior: "smooth",
+                      });
+                    }
+                  }}
+                  aria-label="Scroll to latest message"
+                  className="absolute bottom-4 right-5 z-20 flex h-10 w-10 items-center justify-center rounded-full border border-neutral-700 bg-black text-white shadow-xl hover:border-neutral-500 cursor-pointer"
+                >
+                  <ChevronDown className="h-4 w-4" />
+                </button>
               )}
             </div>
 
-            {/* Monochrome Android-First Composer Dock */}
-            <div className="border-t border-neutral-800 bg-[#09090b] px-3 py-3 sm:px-8">
+            {/* Monochrome Android-First Composer Dock with safe-area padding */}
+            <div className="border-t border-neutral-800 bg-[#09090b] px-3 pt-2.5 pb-[calc(0.65rem+env(safe-area-inset-bottom))] sm:px-8">
               <div className="mx-auto max-w-3xl space-y-2.5">
                 {attachments.length > 0 && (
                   <div className="flex flex-wrap gap-2">
                     {attachments.map((att) => (
                       <div
                         key={att.id}
-                        className="relative flex items-center gap-2 rounded-xl border border-neutral-800 bg-black px-2.5 py-1.5 text-xs text-neutral-200"
+                        className={`relative flex items-center gap-2 rounded-xl border px-2.5 py-1.5 text-xs ${
+                          att.uploadStatus === "error"
+                            ? "border-rose-500/50 bg-rose-950/20 text-rose-200"
+                            : "border-neutral-800 bg-black text-neutral-200"
+                        }`}
                       >
                         {att.kind === "image" && att.previewUrl ? (
                           <img
@@ -1932,17 +2010,47 @@ export const MainChatbot: React.FC<MainChatbotProps> = ({
                             alt={att.name}
                             className="h-8 w-8 rounded object-cover"
                           />
+                        ) : att.kind === "audio" ? (
+                          <Music className="h-4 w-4 text-sky-400 shrink-0" />
+                        ) : att.kind === "video" ? (
+                          <Video className="h-4 w-4 text-sky-400 shrink-0" />
                         ) : (
                           <FileText className="h-4 w-4 text-neutral-400 shrink-0" />
                         )}
-                        <span className="max-w-[140px] truncate">{att.name}</span>
+                        <div className="min-w-0 max-w-[160px] space-y-0.5">
+                          <div className="truncate">{att.name}</div>
+                          {att.uploadStatus === "reading" && (
+                            <div className="h-1 w-24 overflow-hidden rounded-full bg-neutral-800">
+                              <div
+                                className="h-full bg-sky-400 transition-all duration-150"
+                                style={{ width: `${Math.max(10, att.uploadProgress ?? 10)}%` }}
+                              />
+                            </div>
+                          )}
+                          {att.uploadStatus === "error" && att.uploadError && (
+                            <div className="truncate text-[10px] text-rose-300">
+                              {att.uploadError}
+                            </div>
+                          )}
+                        </div>
+                        {att.uploadStatus === "error" && failedFilesRef.current[att.id] && (
+                          <button
+                            type="button"
+                            onClick={() => handleRetryAttachment(att.id)}
+                            title="Retry file"
+                            className="rounded p-0.5 text-amber-300 hover:text-white cursor-pointer"
+                          >
+                            <RefreshCw className="h-3.5 w-3.5" />
+                          </button>
+                        )}
                         <button
                           type="button"
-                          onClick={() =>
+                          onClick={() => {
+                            delete failedFilesRef.current[att.id];
                             setAttachments((prev) =>
                               prev.filter((a) => a.id !== att.id)
-                            )
-                          }
+                            );
+                          }}
                           aria-label={`Remove ${att.name}`}
                           className="text-neutral-400 hover:text-rose-400 cursor-pointer"
                         >
@@ -1980,10 +2088,22 @@ export const MainChatbot: React.FC<MainChatbotProps> = ({
                           {micPaused ? "Resume" : "Pause"}
                         </button>
                       )}
+                      {(recording || micPaused) && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            stopActiveMicEngine(true);
+                            if (!isStreaming) onActivityChange("idle");
+                          }}
+                          className="rounded-lg border border-neutral-700 bg-black px-2.5 py-1 text-[11px] text-rose-300 hover:text-rose-200 cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => {
-                          stopActiveMicEngine();
+                          stopActiveMicEngine(false);
                           if (!isStreaming) onActivityChange("idle");
                         }}
                         className="rounded-lg bg-white px-2.5 py-1 text-[11px] font-semibold text-black hover:bg-neutral-200 cursor-pointer"
@@ -2013,7 +2133,9 @@ export const MainChatbot: React.FC<MainChatbotProps> = ({
                           type="button"
                           onClick={() => {
                             setPlusOpen(false);
-                            setCameraOpen(true);
+                            requestExplicitPermission("camera", () =>
+                              setCameraOpen(true)
+                            );
                           }}
                           className="flex w-full min-h-[40px] items-center gap-2.5 rounded-xl px-3 py-2 text-xs text-neutral-200 hover:bg-neutral-800 cursor-pointer"
                         >
@@ -2025,7 +2147,9 @@ export const MainChatbot: React.FC<MainChatbotProps> = ({
                           type="button"
                           onClick={() => {
                             setPlusOpen(false);
-                            photoInputRef.current?.click();
+                            requestExplicitPermission("files", () =>
+                              photoInputRef.current?.click()
+                            );
                           }}
                           className="flex w-full min-h-[40px] items-center gap-2.5 rounded-xl px-3 py-2 text-xs text-neutral-200 hover:bg-neutral-800 cursor-pointer"
                         >
@@ -2037,19 +2161,23 @@ export const MainChatbot: React.FC<MainChatbotProps> = ({
                           type="button"
                           onClick={() => {
                             setPlusOpen(false);
-                            fileInputRef.current?.click();
+                            requestExplicitPermission("files", () =>
+                              fileInputRef.current?.click()
+                            );
                           }}
                           className="flex w-full min-h-[40px] items-center gap-2.5 rounded-xl px-3 py-2 text-xs text-neutral-200 hover:bg-neutral-800 cursor-pointer"
                         >
                           <FileUp className="h-4 w-4 text-neutral-300" />
-                          <span>File Upload</span>
+                          <span>File / Media Upload</span>
                         </button>
 
                         <button
                           type="button"
                           onClick={() => {
                             setPlusOpen(false);
-                            void handleCaptureScreen();
+                            requestExplicitPermission("screen", () => {
+                              void handleCaptureScreen();
+                            });
                           }}
                           className="flex w-full min-h-[40px] items-center gap-2.5 rounded-xl px-3 py-2 text-xs text-neutral-200 hover:bg-neutral-800 cursor-pointer"
                         >
@@ -2109,8 +2237,8 @@ export const MainChatbot: React.FC<MainChatbotProps> = ({
                         submitMessage();
                       }
                     }}
-                    placeholder="Message AETHER..."
-                    aria-label="Message AETHER"
+                    placeholder="Message..."
+                    aria-label="Message AERIS"
                     className="max-h-40 min-h-[44px] flex-1 resize-none bg-transparent px-2 py-2.5 text-sm text-white placeholder:text-neutral-500 focus:outline-none"
                   />
 
@@ -2147,7 +2275,11 @@ export const MainChatbot: React.FC<MainChatbotProps> = ({
                     <button
                       type="button"
                       onClick={submitMessage}
-                      disabled={!input.trim() && attachments.length === 0}
+                      disabled={
+                        attachments.some((a) => a.uploadStatus === "reading") ||
+                        (!input.trim() &&
+                          !attachments.some((a) => a.uploadStatus !== "error"))
+                      }
                       aria-label="Send message"
                       className="flex h-11 w-11 items-center justify-center rounded-xl bg-white text-black hover:bg-neutral-200 disabled:opacity-35 disabled:cursor-not-allowed transition-colors shrink-0 cursor-pointer"
                     >
@@ -2171,6 +2303,7 @@ export const MainChatbot: React.FC<MainChatbotProps> = ({
               <input
                 ref={fileInputRef}
                 type="file"
+                accept="image/*,audio/*,video/*,.pdf,.txt,.md,.csv,.json,.xml,.yaml,.yml,.log,.html,.css,.js,.ts,.tsx,.jsx,.py"
                 multiple
                 onChange={(e) => {
                   void handleGenericFiles(e.target.files);
@@ -2182,6 +2315,14 @@ export const MainChatbot: React.FC<MainChatbotProps> = ({
           </>
         )}
       </div>
+
+      <PermissionConsentModal
+        open={Boolean(permissionModal?.open)}
+        kind={permissionModal?.kind ?? "files"}
+        deniedHelp={permissionModal?.deniedHelp}
+        onAllow={() => permissionModal?.onAllowed()}
+        onDeny={() => setPermissionModal(null)}
+      />
 
       <CameraCaptureModal
         open={cameraOpen}
@@ -2196,6 +2337,8 @@ export const MainChatbot: React.FC<MainChatbotProps> = ({
             dataBase64: fileData.dataBase64,
             previewUrl: fileData.previewUrl,
             sizeBytes: fileData.sizeBytes,
+            uploadStatus: "ready",
+            uploadProgress: 100,
           };
           setAttachments((prev) => [...prev, att]);
           if (fileData.previewUrl) {

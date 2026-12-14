@@ -1,7 +1,9 @@
-export type ActivePage = "dashboard" | "chatbot" | "editor" | "voice";
+export type ActivePage = "dashboard" | "chatbot" | "voice";
 
 export type ChatbotWorkspaceTab =
   | "chat"
+  | "ide"
+  | "intelligence"
   | "images"
   | "library"
   | "projects"
@@ -10,7 +12,7 @@ export type ChatbotWorkspaceTab =
   | "datacenter"
   | "hub";
 
-export type CoreVisualMode = "core" | "hologram";
+export type CoreVisualMode = "core";
 
 export type AetherActivityState =
   | "idle"
@@ -18,9 +20,12 @@ export type AetherActivityState =
   | "searching"
   | "thinking"
   | "speaking"
-  | "coding";
+  | "error"
+  | "offline";
 
-export type VoiceIdentityId = "aira" | "atlas";
+export type AssistantCompanionId = "aether" | "aeris";
+
+export type VoiceIdentityId = "aether" | "aeris" | "mikasa" | "hinata" | "itachi";
 
 export type VoiceProviderId =
   | "auto"
@@ -41,8 +46,8 @@ export type VoiceEmotion =
 
 export interface VoiceProfileConfig {
   id: VoiceIdentityId;
-  name: "AIRA" | "ATLAS";
-  belongsTo: "AERIS" | "AETHER Core";
+  name: "AETHER" | "AERIS" | "MIKASA" | "HINATA" | "ITACHI";
+  belongsTo: "AETHER" | "AERIS";
   voiceType: "Female" | "Male";
   speed: number;
   pitch: number;
@@ -89,6 +94,7 @@ export interface ProviderStatus {
     groq: boolean;
     mistral: boolean;
     deepseek: boolean;
+    ollama: boolean;
     opensource_llm: boolean;
   };
   capabilities: {
@@ -98,7 +104,6 @@ export interface ProviderStatus {
     vision: boolean;
     tts: boolean;
     imageGeneration: boolean;
-    codingAgent: boolean;
   };
 }
 
@@ -110,6 +115,7 @@ export type AiChatProviderId =
   | "groq"
   | "mistral"
   | "deepseek"
+  | "ollama"
   | "opensource_llm";
 
 export interface ModelRouterPreference {
@@ -127,6 +133,9 @@ export interface RoutedModelCandidate {
   enabled: boolean;
   supportsVision: boolean;
   supportsThinking: boolean;
+  contextWindow?: string;
+  speedTier?: "Fast" | "Balanced" | "Deep";
+  pricingNote?: string;
 }
 
 export interface UserProfileState {
@@ -155,11 +164,14 @@ export interface ChatAttachment {
   id: string;
   name: string;
   mimeType: string;
-  kind: "image" | "file";
+  kind: "image" | "audio" | "video" | "file";
   previewUrl?: string;
   dataBase64?: string;
   textContent?: string;
   sizeBytes: number;
+  uploadStatus?: "reading" | "ready" | "error";
+  uploadProgress?: number;
+  uploadError?: string;
 }
 
 export interface GeneratedImageArtifact {
@@ -174,6 +186,30 @@ export interface GeneratedImageArtifact {
 export interface GroundingSource {
   title: string;
   uri: string;
+}
+
+export interface CycleStepTrace {
+  step: string;
+  detail: string;
+}
+
+export interface ReasoningMetadata {
+  layers: string[];
+  thinkingDepth: "minimal" | "balanced" | "deep";
+  confidenceScore: number;
+  confidenceLabel: "High" | "Moderate" | "Uncertain";
+  uncertaintyNotes: string[];
+  cycleSteps?: CycleStepTrace[];
+  confirmationRequired?: boolean;
+  riskLevel?: "low" | "medium" | "high";
+}
+
+export interface AgentPerspective {
+  agent: "Research" | "Reasoning" | "Planning" | "Verification";
+  summary: string;
+  keyPoints: string[];
+  confidence: number;
+  providerUsed: string;
 }
 
 export interface ChatMessage {
@@ -192,6 +228,9 @@ export interface ChatMessage {
   voiceIdentity?: VoiceIdentityId;
   detectedLanguage?: "en-IN" | "hi-IN" | "en-US";
   enginesUsed?: string[];
+  reasoningMeta?: ReasoningMetadata;
+  agentPerspectives?: AgentPerspective[];
+  agentDisagreements?: string[];
   activeProviderName?: string;
   activeModel?: string;
   feedback?: "like" | "dislike";
@@ -200,6 +239,7 @@ export interface ChatMessage {
   createdAt: number;
   isStreaming?: boolean;
   error?: string;
+  errorCode?: string;
 }
 
 export interface ChatConversation {
@@ -255,6 +295,7 @@ export type IntegrationProviderId =
   | "groq"
   | "mistral"
   | "deepseek"
+  | "ollama"
   | "opensource_llm"
   | "elevenlabs"
   | "binance"
@@ -325,74 +366,54 @@ export interface WebSearchResultItem {
     | "Web";
 }
 
-export interface WorkspaceFile {
-  path: string;
+export type MemoryTier =
+  | "working"
+  | "short_term"
+  | "long_term"
+  | "episodic"
+  | "semantic"
+  | "procedural"
+  | "associative"
+  | "project"
+  | "conversation"
+  | "temporary";
+
+export type MemorySourceTag =
+  | "Verified Fact"
+  | "User-Provided"
+  | "Inference"
+  | "Temporary"
+  | "Outdated";
+
+export interface MemoryVersionRecord {
   content: string;
-}
-
-export interface FileSnapshot {
-  id: string;
-  path: string;
-  content: string;
-  label: string;
-  timestamp: number;
-}
-
-export type ProjectCategory =
-  | "website"
-  | "web"
-  | "game"
-  | "mobile"
-  | "node"
-  | "python";
-
-export interface WorkspaceProject {
-  id: string;
-  name: string;
-  category: ProjectCategory;
-  files: WorkspaceFile[];
-  openTabs: string[];
-  activePath: string;
   updatedAt: number;
+  reason?: string;
 }
 
-export interface DiagnosticItem {
-  file: string;
-  line: number;
-  column: number;
-  severity: "error" | "warning";
-  message: string;
-  source: string;
-}
-
-export interface TerminalEntry {
+export interface MemoryEntry {
   id: string;
-  type: "command" | "stdout" | "stderr" | "info" | "preview";
-  text: string;
-  timestamp: number;
-}
-
-export interface AgentToolStep {
-  id: string;
-  name: string;
-  detail: string;
-  status: "running" | "done" | "error";
-}
-
-export interface CodingAgentMessage {
-  id: string;
-  role: "user" | "assistant";
   content: string;
-  steps?: AgentToolStep[];
+  tier: MemoryTier;
+  importance: number;
+  tags: string[];
+  linkedIds: string[];
   createdAt: number;
-  isStreaming?: boolean;
-  error?: string;
+  updatedAt: number;
+  sourceTag?: MemorySourceTag;
+  expiresAt?: number;
+  versionHistory?: MemoryVersionRecord[];
+  conflictWithId?: string;
+  conflictReason?: string;
+  stale?: boolean;
+  sourceConversationId?: string;
 }
 
 export interface AetherMemoryPreferences {
   enabled: boolean;
   autoLearn: boolean;
   notes: string[];
+  entries?: MemoryEntry[];
   customBehavior: string;
 }
 
@@ -426,6 +447,17 @@ export interface TaskManagerItem {
   updatedAt: number;
 }
 
+export interface ReminderRoutineItem {
+  id: string;
+  title: string;
+  kind: "reminder" | "routine" | "schedule";
+  dueAt?: number;
+  cronLabel?: string;
+  completed: boolean;
+  notes?: string;
+  createdAt: number;
+}
+
 export interface KnowledgeGraphEdge {
   sourceLabel: string;
   sourceType: "Library" | "Project" | "Conversation" | "Memory";
@@ -445,4 +477,242 @@ export interface DataSummaryReport {
   }>;
   nullCount: number;
   previewRows: string[][];
+  distribution?: Array<{ label: string; count: number }>;
+}
+
+export type AgentRole =
+  | "Research"
+  | "Coding"
+  | "Browser"
+  | "File"
+  | "Data Analysis"
+  | "Project Management"
+  | "Testing"
+  | "Knowledge";
+
+export interface AutonomousJobStep {
+  id: string;
+  title: string;
+  status: "pending" | "running" | "completed" | "failed" | "awaiting_approval";
+  output?: string;
+  error?: string;
+  attempts: number;
+}
+
+export interface AutonomousJob {
+  id: string;
+  goal: string;
+  companion: AssistantCompanionId;
+  agentRole?: AgentRole | string;
+  priority?: "high" | "medium" | "low";
+  dependsOnJobId?: string;
+  mode: "goal" | "interval" | "research";
+  intervalMinutes?: number;
+  status:
+    | "queued"
+    | "running"
+    | "awaiting_approval"
+    | "completed"
+    | "failed"
+    | "cancelled";
+  riskLevel: "low" | "medium" | "high";
+  approvalNote?: string;
+  steps: AutonomousJobStep[];
+  logs: string[];
+  retries: number;
+  maxRetries: number;
+  createdAt: number;
+  updatedAt: number;
+  nextRunAt?: number;
+}
+
+export interface CustomAgentDefinition {
+  id: string;
+  name: string;
+  specialty: string;
+  systemDirective: string;
+  defaultPriority: "high" | "medium" | "low";
+  createdAt: number;
+}
+
+export interface EventWorkflowRule {
+  id: string;
+  name: string;
+  triggerType: "chat_keyword" | "interval_tick" | "job_completed";
+  triggerPattern: string;
+  actionGoalTemplate: string;
+  agentRole: string;
+  enabled: boolean;
+  lastTriggeredAt?: number;
+  createdAt: number;
+}
+
+export interface EvolutionCycleSnapshot {
+  cycleNumber: number;
+  stage: "COLLECT" | "VALIDATE" | "ANALYZE" | "ORGANIZE" | "LEARN" | "EVALUATE" | "IMPROVE";
+  lastRunAt: number;
+  totalSignalsCollected: number;
+  validatedInsights: number;
+  promptsRefined: number;
+  weightsModified: false;
+  history: Array<{
+    cycle: number;
+    stage: string;
+    summary: string;
+    timestamp: number;
+  }>;
+}
+
+export interface GamingMatchRecord {
+  id?: string;
+  game?: string;
+  mapOrMode?: string;
+  characterOrClass?: string;
+  result: "win" | "loss" | "draw";
+  kills?: number;
+  deaths?: number;
+  assists?: number;
+  score?: number;
+  durationMinutes?: number;
+  ratingDelta?: number;
+  timestamp?: string;
+}
+
+export interface GamingTelemetryReport {
+  totalMatches: number;
+  wins: number;
+  losses: number;
+  draws: number;
+  winRatePct: number;
+  avgKda: number;
+  avgKills: number;
+  avgDeaths: number;
+  avgScore: number;
+  totalRatingDelta: number;
+  recentVsEarlierDeltaPct: number;
+  bestCharacterOrMode: string | null;
+  weakestCharacterOrMode: string | null;
+  strengths: string[];
+  weaknesses: string[];
+  recommendations: string[];
+}
+
+export interface PublicGamingStatsResponse {
+  platform: "chess.com" | "opendota";
+  playerId: string;
+  summary: {
+    rating?: number;
+    wins?: number;
+    losses?: number;
+    winRatePct?: number;
+    rankTier?: string;
+    profileUrl: string;
+  };
+  rawHighlights: Array<{ label: string; value: string }>;
+}
+
+export interface IdeProjectDiagnosticsAnalysis {
+  projectId: string;
+  architecture: {
+    totalFiles: number;
+    totalLines: number;
+    languages: Record<string, number>;
+    entryPoints: string[];
+    recommendations: string[];
+  };
+  schemaHelper: {
+    detectedEntities: string[];
+    suggestedIndexes: string[];
+    sqlPreview: string;
+  };
+  securityAudit: {
+    riskCount: number;
+    findings: Array<{
+      file: string;
+      severity: "low" | "medium" | "high";
+      issue: string;
+    }>;
+  };
+}
+
+export interface SkillVersionEntry {
+  version: number;
+  content: string;
+  note: string;
+  updatedAt: number;
+}
+
+export interface SkillLibraryItem {
+  id: string;
+  name: string;
+  category: "prompt" | "code" | "workflow";
+  description: string;
+  content: string;
+  version: number;
+  history: SkillVersionEntry[];
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface SecurityAuditLogEntry {
+  id: string;
+  category: "action_gate" | "ssrf" | "vault" | "approval" | "privacy";
+  severity: "low" | "medium" | "high";
+  target: string;
+  decision: "allowed" | "blocked" | "approval_required";
+  reason: string;
+  timestamp: number;
+}
+
+export interface PerformanceSnapshot {
+  startupMs: number | null;
+  lastNavigationMs: number | null;
+  lastSubmitLatencyMs: number | null;
+  lastTtftMs: number | null;
+  lastTotalStreamMs: number | null;
+  avgTtftMs: number | null;
+  currentFps: number;
+  heapUsedMb: number | null;
+  qualityPreset: "auto" | "high" | "balanced" | "battery";
+  resolvedTier: "high" | "balanced" | "battery";
+  activeAnimationsPaused: boolean;
+  cacheHits: number;
+  samplesCount: number;
+}
+
+export type FeatureCompletionStatus =
+  | "Implemented"
+  | "Tested Successfully"
+  | "Partially Implemented"
+  | "Requires API Credentials"
+  | "Requires External Service"
+  | "Requires Cloud Infrastructure"
+  | "Pending";
+
+export type ImplementationRealStatus = FeatureCompletionStatus;
+
+export interface SubsystemTrackerItem {
+  id: string;
+  name: string;
+  domain: string;
+  status: FeatureCompletionStatus;
+  detail: string;
+}
+
+export interface DeviceNodeSpec {
+  id: string;
+  name: string;
+  platform: "Android" | "Windows" | "Linux" | "Browser" | "Cloud" | "Ollama" | "IoT";
+  status: "Active in Browser" | "Source Included" | "Optional Endpoint" | "Future Contract";
+  capabilities: string[];
+  detail: string;
+}
+
+export interface FutureArchitectureSpec {
+  id: string;
+  name: string;
+  domain: string;
+  status: FeatureCompletionStatus;
+  contractSummary: string;
+  externalRequirement?: string;
 }

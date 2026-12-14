@@ -17,6 +17,8 @@ import {
   ListTodo,
   Network,
   BarChart2,
+  Calendar,
+  Code2,
 } from "lucide-react";
 import {
   AetherMemoryPreferences,
@@ -26,16 +28,19 @@ import {
   ChatFeedbackEntry,
   ChatProject,
   LibraryItem,
+  ReminderRoutineItem,
   TaskManagerItem,
   VoiceSettingsState,
-  WorkspaceProject,
 } from "../types/aether";
 import {
-  AETHER_15_MODULAR_SYSTEMS,
+  AETHER_5_PILLARS,
+  AETHER_20_MODULAR_SYSTEMS,
   AetherSafeBackupPayload,
   aetherFeedbackStore,
+  aetherReminderStore,
   aetherTaskStore,
   buildKnowledgeGraph,
+  buildRemindersIcsContent,
   searchPersonalKnowledgeBase,
 } from "../architecture/aetherCapabilities";
 
@@ -43,7 +48,6 @@ interface WorkspaceHubViewProps {
   libraryItems: LibraryItem[];
   chatProjects: ChatProject[];
   conversations: ChatConversation[];
-  workspaceProjects: WorkspaceProject[];
   memoryPrefs: AetherMemoryPreferences;
   voiceSettings: VoiceSettingsState;
   workflows: AetherWorkflow[];
@@ -63,13 +67,14 @@ interface WorkspaceHubViewProps {
   onRestoreBackup: (payload: AetherSafeBackupPayload) => void;
   onOpenVoiceSettings: () => void;
   onOpenIntegrations: () => void;
+  onOpenIntelligenceLab?: () => void;
+  onOpenMasterIde?: () => void;
 }
 
 export const WorkspaceHubView: React.FC<WorkspaceHubViewProps> = ({
   libraryItems,
   chatProjects,
   conversations,
-  workspaceProjects,
   memoryPrefs,
   voiceSettings,
   workflows,
@@ -89,6 +94,8 @@ export const WorkspaceHubView: React.FC<WorkspaceHubViewProps> = ({
   onRestoreBackup,
   onOpenVoiceSettings,
   onOpenIntegrations,
+  onOpenIntelligenceLab,
+  onOpenMasterIde,
 }) => {
   const [knowledgeQuery, setKnowledgeQuery] = useState("");
   const [taskTitle, setTaskTitle] = useState("");
@@ -97,6 +104,10 @@ export const WorkspaceHubView: React.FC<WorkspaceHubViewProps> = ({
   const [wfPrompt, setWfPrompt] = useState("");
   const [wfInterval, setWfInterval] = useState(0);
   const [runningWfId, setRunningWfId] = useState<string | null>(null);
+  const [reminders, setReminders] = useState<ReminderRoutineItem[]>(() => aetherReminderStore.load());
+  const [reminderTitle, setReminderTitle] = useState("");
+  const [reminderKind, setReminderKind] = useState<ReminderRoutineItem["kind"]>("reminder");
+  const [reminderDueStr, setReminderDueStr] = useState("");
   const [notice, setNotice] = useState<{ type: "ok" | "error"; text: string } | null>(null);
 
   const knowledgeMatches = useMemo(
@@ -152,6 +163,39 @@ export const WorkspaceHubView: React.FC<WorkspaceHubViewProps> = ({
     setNotice({ type: "ok", text: `Workflow '${created.name}' added.` });
   };
 
+  const handleAddReminder = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!reminderTitle.trim()) return;
+    const dueTs = reminderDueStr ? Date.parse(reminderDueStr) : undefined;
+    const nextItem: ReminderRoutineItem = {
+      id: `rem-${Date.now()}`,
+      title: reminderTitle.trim(),
+      kind: reminderKind,
+      dueAt: dueTs && !Number.isNaN(dueTs) ? dueTs : undefined,
+      completed: false,
+      createdAt: Date.now(),
+    };
+    const nextList = [nextItem, ...reminders];
+    setReminders(nextList);
+    aetherReminderStore.save(nextList);
+    setReminderTitle("");
+    setReminderDueStr("");
+    setNotice({ type: "ok", text: `Saved ${nextItem.kind}: ${nextItem.title}` });
+  };
+
+  const handleExportIcs = () => {
+    if (reminders.length === 0) return;
+    const ics = buildRemindersIcsContent(reminders);
+    const blob = new Blob([ics], { type: "text/calendar;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `aeris-schedule-${new Date().toISOString().slice(0, 10)}.ics`;
+    a.click();
+    URL.revokeObjectURL(url);
+    setNotice({ type: "ok", text: `Exported ${reminders.length} schedule event(s) to .ics calendar file.` });
+  };
+
   const handleExportBackup = () => {
     const payload: AetherSafeBackupPayload = {
       version: 1,
@@ -161,7 +205,6 @@ export const WorkspaceHubView: React.FC<WorkspaceHubViewProps> = ({
       voiceSettings,
       conversations,
       chatProjects,
-      workspaceProjects,
       tasks,
       feedbackEntries,
     };
@@ -204,13 +247,33 @@ export const WorkspaceHubView: React.FC<WorkspaceHubViewProps> = ({
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h1 className="font-display text-xl font-semibold text-white">
-              AETHER Workspace Hub & Modular Core
+              AETHER Workspace Hub &amp; Universal Core
             </h1>
             <p className="mt-1 text-xs sm:text-sm text-neutral-400">
-              Task manager, personal knowledge graph, autonomous workflows, evaluation metrics, and 15 modular core systems.
+              Task manager, reminders &amp; .ics schedules, knowledge graph, workflows, and 20 modular systems across 5 Pillars.
             </p>
           </div>
           <div className="flex flex-wrap gap-2">
+            {onOpenMasterIde && (
+              <button
+                type="button"
+                onClick={onOpenMasterIde}
+                className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-neutral-700 bg-[#141416] px-3 py-1.5 text-xs font-medium text-white hover:border-neutral-500 cursor-pointer"
+              >
+                <Code2 className="h-3.5 w-3.5 text-sky-400" />
+                <span>MASTER IDE</span>
+              </button>
+            )}
+            {onOpenIntelligenceLab && (
+              <button
+                type="button"
+                onClick={onOpenIntelligenceLab}
+                className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-neutral-700 bg-[#141416] px-3 py-1.5 text-xs font-medium text-white hover:border-neutral-500 cursor-pointer"
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                <span>Intelligence Lab</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={onCaptureScreenToChat}
@@ -419,7 +482,7 @@ export const WorkspaceHubView: React.FC<WorkspaceHubViewProps> = ({
                       }
                       className="rounded-lg bg-white px-2.5 py-1 text-[11px] font-semibold text-black hover:bg-neutral-200 shrink-0 cursor-pointer"
                     >
-                      Ask AETHER
+                      Ask AERIS
                     </button>
                   </div>
                 ))
@@ -610,11 +673,117 @@ export const WorkspaceHubView: React.FC<WorkspaceHubViewProps> = ({
           </section>
         </div>
 
-        {/* 15-Module Architecture Matrix */}
+        {/* Personal Assistant Reminders, Routines & .ics Export */}
+        <section className="rounded-2xl border border-neutral-800 bg-[#0d0d0f] p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="font-display text-base font-semibold text-white flex items-center gap-2">
+              <Calendar className="h-4 w-4" />
+              <span>Personal Assistant Schedules &amp; Routines ({reminders.length})</span>
+            </h2>
+            {reminders.length > 0 && (
+              <button
+                type="button"
+                onClick={handleExportIcs}
+                className="inline-flex min-h-[34px] items-center gap-1.5 rounded-xl border border-neutral-700 bg-black px-3 py-1 text-xs text-neutral-200 hover:border-neutral-500 cursor-pointer"
+              >
+                <Download className="h-3.5 w-3.5" />
+                <span>Export .ics Calendar</span>
+              </button>
+            )}
+          </div>
+
+          <form onSubmit={handleAddReminder} className="grid grid-cols-1 sm:grid-cols-4 gap-2">
+            <input
+              type="text"
+              required
+              value={reminderTitle}
+              onChange={(e) => setReminderTitle(e.target.value)}
+              placeholder="Reminder or routine title..."
+              className="sm:col-span-2 min-h-[38px] rounded-xl border border-neutral-800 bg-black px-3 py-1.5 text-xs text-white focus:border-neutral-600 focus:outline-none"
+            />
+            <select
+              value={reminderKind}
+              onChange={(e) => setReminderKind(e.target.value as ReminderRoutineItem["kind"])}
+              className="min-h-[38px] rounded-xl border border-neutral-800 bg-black px-2.5 py-1.5 text-xs text-white focus:outline-none"
+            >
+              <option value="reminder">Reminder</option>
+              <option value="routine">Daily Routine</option>
+              <option value="schedule">Calendar Event</option>
+            </select>
+            <div className="flex gap-2">
+              <input
+                type="datetime-local"
+                value={reminderDueStr}
+                onChange={(e) => setReminderDueStr(e.target.value)}
+                className="flex-1 min-w-0 min-h-[38px] rounded-xl border border-neutral-800 bg-black px-2 py-1 text-[11px] text-neutral-200 focus:outline-none"
+              />
+              <button
+                type="submit"
+                className="inline-flex min-h-[38px] items-center gap-1 rounded-xl bg-white px-3 py-1.5 text-xs font-semibold text-black hover:bg-neutral-200 cursor-pointer shrink-0"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                <span>Save</span>
+              </button>
+            </div>
+          </form>
+
+          {reminders.length > 0 && (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-48 overflow-y-auto">
+              {reminders.map((rem) => (
+                <div
+                  key={rem.id}
+                  className="flex items-center justify-between gap-2 rounded-xl border border-neutral-800 bg-black px-3 py-2 text-xs"
+                >
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const next = reminders.map((r) =>
+                        r.id === rem.id ? { ...r, completed: !r.completed } : r
+                      );
+                      setReminders(next);
+                      aetherReminderStore.save(next);
+                    }}
+                    className="flex items-center gap-2 min-w-0 text-left cursor-pointer"
+                  >
+                    <span
+                      className={`h-3.5 w-3.5 rounded-sm border shrink-0 flex items-center justify-center ${
+                        rem.completed ? "border-white bg-white text-black" : "border-neutral-600"
+                      }`}
+                    >
+                      {rem.completed ? "✓" : ""}
+                    </span>
+                    <div className="min-w-0">
+                      <div className={`truncate ${rem.completed ? "line-through text-neutral-500" : "text-white"}`}>
+                        {rem.title}
+                      </div>
+                      <div className="text-[10px] font-mono text-neutral-500">
+                        {rem.kind.toUpperCase()}
+                        {rem.dueAt ? ` · ${new Date(rem.dueAt).toLocaleString()}` : ""}
+                      </div>
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const next = reminders.filter((r) => r.id !== rem.id);
+                      setReminders(next);
+                      aetherReminderStore.save(next);
+                    }}
+                    className="p-1 text-neutral-500 hover:text-rose-400 cursor-pointer shrink-0"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+
+        {/* 5 Pillars & 20-Module Universal Architecture Matrix */}
         <section className="rounded-2xl border border-neutral-800 bg-[#0d0d0f] p-5 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h2 className="font-display text-base font-semibold text-white">
-              AETHER 15-Module Intelligence Architecture
+              AETHER 20-Module Universal Architecture (5 Pillars)
             </h2>
             <span className="inline-flex items-center gap-1.5 text-[11px] text-neutral-400">
               <Smartphone className="h-3.5 w-3.5" />
@@ -622,8 +791,20 @@ export const WorkspaceHubView: React.FC<WorkspaceHubViewProps> = ({
             </span>
           </div>
 
+          <div className="grid grid-cols-1 sm:grid-cols-5 gap-2">
+            {AETHER_5_PILLARS.map((pillar) => (
+              <div
+                key={pillar.id}
+                className="rounded-xl border border-neutral-800 bg-black p-2.5 text-[11px] space-y-1"
+              >
+                <div className="font-display font-semibold text-white">{pillar.title}</div>
+                <p className="text-[10px] text-neutral-400 leading-snug">{pillar.summary}</p>
+              </div>
+            ))}
+          </div>
+
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-            {AETHER_15_MODULAR_SYSTEMS.map((cap) => (
+            {AETHER_20_MODULAR_SYSTEMS.map((cap) => (
               <div
                 key={cap.id}
                 className="rounded-xl border border-neutral-800 bg-black p-3.5 text-xs space-y-1.5"
@@ -642,7 +823,9 @@ export const WorkspaceHubView: React.FC<WorkspaceHubViewProps> = ({
                     {cap.status}
                   </span>
                 </div>
-                <div className="text-[10px] text-neutral-400 font-mono">{cap.layer}</div>
+                <div className="text-[10px] text-neutral-400 font-mono">
+                  {cap.pillar} · {cap.layer}
+                </div>
                 <p className="text-[11px] text-neutral-400 leading-snug">{cap.description}</p>
               </div>
             ))}

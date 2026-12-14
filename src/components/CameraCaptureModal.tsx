@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Camera, X, RotateCcw, Check } from "lucide-react";
+import { Camera, X, RotateCcw, Check, ShieldAlert } from "lucide-react";
 
 interface CameraCaptureModalProps {
   open: boolean;
@@ -53,17 +53,26 @@ export const CameraCaptureModal: React.FC<CameraCaptureModalProps> = ({
         await videoRef.current.play();
       }
     } catch (err) {
-      const msg =
-        err instanceof Error
-          ? err.message
-          : "Unable to access camera. Check browser permissions.";
-      setError(msg);
+      const name = err instanceof Error ? err.name : "";
+      if (name === "NotAllowedError" || name === "PermissionDeniedError") {
+        setError(
+          "Camera permission was denied. Click the camera/lock icon in your address bar (or OS Camera Privacy settings) to allow access, then tap Retry Camera."
+        );
+      } else if (name === "NotFoundError" || name === "DevicesNotFoundError") {
+        setError("No camera device was detected on this system.");
+      } else {
+        setError(
+          err instanceof Error
+            ? err.message
+            : "Unable to access camera. Check browser permissions."
+        );
+      }
     }
   };
 
   useEffect(() => {
     if (open) {
-      startCamera();
+      void startCamera();
     } else {
       stopStream();
     }
@@ -103,14 +112,14 @@ export const CameraCaptureModal: React.FC<CameraCaptureModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm"
       role="dialog"
       aria-modal="true"
       aria-label="Camera Capture"
     >
-      <div className="w-full max-w-lg overflow-hidden rounded-2xl border border-slate-800 bg-[#0b1120]">
-        <div className="flex items-center justify-between border-b border-slate-800 px-5 py-3.5">
-          <div className="flex items-center gap-2 text-sm font-semibold text-slate-100">
+      <div className="w-full max-w-lg overflow-hidden rounded-2xl border border-neutral-800 bg-[#0d0d0f] shadow-2xl">
+        <div className="flex items-center justify-between border-b border-neutral-800 px-5 py-3.5">
+          <div className="flex items-center gap-2 text-sm font-semibold text-white">
             <Camera className="h-4 w-4 text-sky-400" />
             <span>Capture Photo</span>
           </div>
@@ -118,7 +127,7 @@ export const CameraCaptureModal: React.FC<CameraCaptureModalProps> = ({
             type="button"
             onClick={onClose}
             aria-label="Close camera"
-            className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-slate-100 cursor-pointer"
+            className="rounded-lg p-1.5 text-neutral-400 hover:bg-neutral-800 hover:text-white cursor-pointer"
           >
             <X className="h-4 w-4" />
           </button>
@@ -126,12 +135,13 @@ export const CameraCaptureModal: React.FC<CameraCaptureModalProps> = ({
 
         <div className="p-4">
           {error ? (
-            <div className="flex flex-col items-center justify-center gap-3 rounded-xl border border-rose-900/60 bg-rose-950/25 p-8 text-center">
-              <p className="text-sm text-rose-200">{error}</p>
+            <div className="flex flex-col items-center justify-center gap-3 rounded-xl border border-rose-500/40 bg-rose-950/20 p-6 text-center">
+              <ShieldAlert className="h-7 w-7 text-rose-400" />
+              <p className="text-xs leading-relaxed text-rose-200">{error}</p>
               <button
                 type="button"
-                onClick={startCamera}
-                className="rounded-lg bg-slate-800 px-4 py-2 text-xs font-medium text-slate-100 hover:bg-slate-700 cursor-pointer"
+                onClick={() => void startCamera()}
+                className="rounded-xl bg-white px-4 py-2 text-xs font-semibold text-black hover:bg-neutral-200 cursor-pointer"
               >
                 Retry Camera
               </button>
@@ -152,13 +162,13 @@ export const CameraCaptureModal: React.FC<CameraCaptureModalProps> = ({
           )}
         </div>
 
-        <div className="flex items-center justify-end gap-2 border-t border-slate-800 px-5 py-3">
+        <div className="flex items-center justify-end gap-2 border-t border-neutral-800 bg-black/40 px-5 py-3">
           {capturedUrl ? (
             <>
               <button
                 type="button"
-                onClick={startCamera}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800 cursor-pointer"
+                onClick={() => void startCamera()}
+                className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-neutral-700 px-3.5 py-2 text-xs font-medium text-neutral-200 hover:bg-neutral-800 cursor-pointer"
               >
                 <RotateCcw className="h-3.5 w-3.5" />
                 <span>Retake</span>
@@ -166,7 +176,7 @@ export const CameraCaptureModal: React.FC<CameraCaptureModalProps> = ({
               <button
                 type="button"
                 onClick={handleConfirm}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-4 py-2 text-xs font-medium text-white hover:bg-sky-500 cursor-pointer"
+                className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl bg-white px-4 py-2 text-xs font-semibold text-black hover:bg-neutral-200 cursor-pointer"
               >
                 <Check className="h-3.5 w-3.5" />
                 <span>Attach Photo</span>
@@ -177,7 +187,7 @@ export const CameraCaptureModal: React.FC<CameraCaptureModalProps> = ({
               <button
                 type="button"
                 onClick={onClose}
-                className="rounded-lg border border-slate-700 px-3.5 py-2 text-xs font-medium text-slate-300 hover:bg-slate-800 cursor-pointer"
+                className="min-h-[38px] rounded-xl border border-neutral-700 px-3.5 py-2 text-xs font-medium text-neutral-300 hover:bg-neutral-800 cursor-pointer"
               >
                 Cancel
               </button>
@@ -185,7 +195,7 @@ export const CameraCaptureModal: React.FC<CameraCaptureModalProps> = ({
                 type="button"
                 disabled={Boolean(error)}
                 onClick={handleSnap}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-4 py-2 text-xs font-medium text-white hover:bg-sky-500 disabled:opacity-45 cursor-pointer"
+                className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl bg-white px-4 py-2 text-xs font-semibold text-black hover:bg-neutral-200 disabled:opacity-45 cursor-pointer"
               >
                 <Camera className="h-3.5 w-3.5" />
                 <span>Snap Photo</span>

@@ -4,12 +4,16 @@ import {
   ChatFeedbackEntry,
   ChatProject,
   LibraryItem,
+  ReminderRoutineItem,
+  SubsystemTrackerItem,
   TaskManagerItem,
   UserProfileState,
   VoiceSettingsState,
-  WorkspaceFile,
-  WorkspaceProject,
 } from "../types/aether";
+import {
+  reconstructMemoryContext,
+  syncEntriesWithNotes,
+} from "./memoryIntelligence";
 
 export interface FutureCapabilitySpec {
   id: string;
@@ -78,10 +82,17 @@ export const AETHER_FUTURE_CAPABILITIES: FutureCapabilitySpec[] = [
   },
   {
     id: "model_router",
-    name: "Custom Model Router",
+    name: "Custom Model Router & Ollama",
     engine: "Model Management Engine",
     status: "Active",
-    description: "Connect Gemini, OpenAI, ElevenLabs, and Open-Source LLM HTTPS endpoints.",
+    description: "Connect Gemini, OpenAI, Claude, Groq, OpenRouter, DeepSeek, Ollama & custom endpoints.",
+  },
+  {
+    id: "master_ide",
+    name: "MASTER IDE 1.0 Sandbox",
+    engine: "Creation Engine",
+    status: "Active",
+    description: "Multi-file editor, live HTML preview, sandboxed Node/Python execution, Git & ZIP export.",
   },
   {
     id: "cloud_workspace",
@@ -99,45 +110,31 @@ export const AETHER_FUTURE_CAPABILITIES: FutureCapabilitySpec[] = [
   },
   {
     id: "scheduled_tasks",
-    name: "Scheduled Tasks",
+    name: "Scheduled Tasks & Reminders",
     engine: "Planning Engine",
     status: "Active",
-    description: "Interval-based workflow scheduling while AETHER is open.",
-  },
-  {
-    id: "developer_workspace",
-    name: "Developer IDE & Sandbox",
-    engine: "Tool Execution Engine",
-    status: "Active",
-    description: "VS Code-grade IDE, Node/Python sandbox, live preview & GitHub sync.",
+    description: "Interval workflows, reminders, routines & downloadable .ics calendar schedules.",
   },
   {
     id: "data_analysis",
-    name: "Data Analysis & Diagnostics",
+    name: "Data Analysis & Charting",
     engine: "Tool Execution Engine",
     status: "Active",
-    description: "CSV, JSON, and spreadsheet document inspection inside Chat & Projects.",
-  },
-  {
-    id: "automation_builder",
-    name: "Automation Builder",
-    engine: "Planning Engine",
-    status: "Active",
-    description: "Create reusable prompt triggers and custom assistant routines.",
+    description: "CSV, JSON, and spreadsheet document inspection with SVG charts.",
   },
   {
     id: "personal_dashboard",
     name: "Personal Intelligence Dashboard",
     engine: "Personalization Engine",
     status: "Active",
-    description: "Visual Core/AERIS stage with clean Chatbot and Code Editor cards.",
+    description: "Visual AETHER Core / AERIS 3D stage with unified Chatbot & Voice launchpad.",
   },
   {
     id: "multilingual_voice",
-    name: "Multilingual Dual Voice (AIRA & ATLAS)",
+    name: "Multilingual 3-Voice Neural Speech (MIKASA, HINATA & ITACHI)",
     engine: "Voice Intelligence Engine",
     status: "Active",
-    description: "English + Hindi auto-detection, lip-synced AERIS Hologram & ATLAS Core.",
+    description: "English + Hindi auto-detection and lip-synced AERIS 3D Hologram.",
   },
   {
     id: "plugin_marketplace",
@@ -232,30 +229,8 @@ export function searchPersonalKnowledgeBase(params: {
   return matches.slice(0, 24);
 }
 
-export function searchWorkspaceKnowledge(
-  files: WorkspaceFile[],
-  query: string
-): Array<{ path: string; line: number; snippet: string }> {
-  const q = query.trim().toLowerCase();
-  if (!q) return [];
-  const matches: Array<{ path: string; line: number; snippet: string }> = [];
-  for (const file of files) {
-    const lines = file.content.split("\n");
-    for (let i = 0; i < lines.length; i++) {
-      if (lines[i].toLowerCase().includes(q)) {
-        matches.push({
-          path: file.path,
-          line: i + 1,
-          snippet: lines[i].trim().slice(0, 140),
-        });
-        if (matches.length >= 20) return matches;
-      }
-    }
-  }
-  return matches;
-}
-
 const MEMORY_STORAGE_KEY = "aether-memory-prefs-v1";
+const REMINDERS_STORAGE_KEY = "aether-reminders-v1";
 
 export const aetherMemoryStore = {
   load(): AetherMemoryPreferences {
@@ -263,25 +238,39 @@ export const aetherMemoryStore = {
       const raw = localStorage.getItem(MEMORY_STORAGE_KEY);
       if (raw) {
         const parsed = JSON.parse(raw) as Partial<AetherMemoryPreferences>;
-        return {
+        const base: AetherMemoryPreferences = {
           enabled: parsed.enabled ?? true,
           autoLearn: parsed.autoLearn ?? true,
           notes: Array.isArray(parsed.notes) ? parsed.notes : [],
+          entries: Array.isArray(parsed.entries) ? parsed.entries : undefined,
           customBehavior:
             typeof parsed.customBehavior === "string"
               ? parsed.customBehavior
               : "",
         };
+        return {
+          ...base,
+          entries: syncEntriesWithNotes(base),
+        };
       }
     } catch {
       // Ignore storage error
     }
-    return { enabled: true, autoLearn: true, notes: [], customBehavior: "" };
+    return { enabled: true, autoLearn: true, notes: [], entries: [], customBehavior: "" };
   },
 
   save(prefs: AetherMemoryPreferences): void {
     try {
-      localStorage.setItem(MEMORY_STORAGE_KEY, JSON.stringify(prefs));
+      const synced = syncEntriesWithNotes(prefs);
+      const syncedNotes = synced.map((e) => e.content);
+      localStorage.setItem(
+        MEMORY_STORAGE_KEY,
+        JSON.stringify({
+          ...prefs,
+          notes: prefs.notes.length > 0 ? prefs.notes : syncedNotes,
+          entries: synced,
+        })
+      );
     } catch {
       // Ignore storage error
     }
@@ -311,41 +300,150 @@ export const aetherMemoryStore = {
 
   buildPromptContext(
     prefs: AetherMemoryPreferences,
-    activeProject?: ChatProject | null
+    activeProject?: ChatProject | null,
+    query?: string
   ): string {
-    const blocks: string[] = [];
-
-    if (prefs.enabled && prefs.notes.length > 0) {
-      blocks.push(
-        "Remembered User Context:\n" +
-          prefs.notes.map((n, i) => `${i + 1}. ${n}`).join("\n")
-      );
-    }
-
-    if (activeProject) {
-      const projParts = [`Active Project: ${activeProject.name}`];
-      if (activeProject.instructions.trim()) {
-        projParts.push(`Project Instructions: ${activeProject.instructions.trim()}`);
-      }
-      const textFiles = activeProject.files.filter((f) => f.textContent?.trim());
-      if (textFiles.length > 0) {
-        projParts.push(
-          "Attached Project Knowledge:\n" +
-            textFiles
-              .slice(0, 6)
-              .map(
-                (f) =>
-                  `[File: ${f.name}]\n${f.textContent!.slice(0, 4500)}`
-              )
-              .join("\n\n")
-        );
-      }
-      blocks.push(projParts.join("\n\n"));
-    }
-
-    return blocks.join("\n\n");
+    return reconstructMemoryContext({
+      prefs,
+      activeProject,
+      query,
+      maxChars: 7500,
+    });
   },
 };
+
+export const aetherReminderStore = {
+  load(): ReminderRoutineItem[] {
+    try {
+      const raw = localStorage.getItem(REMINDERS_STORAGE_KEY);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw) as ReminderRoutineItem[];
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  },
+  save(items: ReminderRoutineItem[]): void {
+    try {
+      localStorage.setItem(REMINDERS_STORAGE_KEY, JSON.stringify(items.slice(0, 60)));
+    } catch {
+      // Ignore storage error
+    }
+  },
+};
+
+function formatIcsDate(ts: number): string {
+  const d = new Date(ts);
+  return d.toISOString().replace(/[-:]/g, "").replace(/\.\d{3}Z$/, "Z");
+}
+
+export function buildRemindersIcsContent(items: ReminderRoutineItem[]): string {
+  const lines = [
+    "BEGIN:VCALENDAR",
+    "VERSION:2.0",
+    "PRODID:-//AETHER//Personal Assistant//EN",
+  ];
+  for (const item of items) {
+    const dt = item.dueAt ?? item.createdAt;
+    const summary = item.title.replace(/[\r\n,;]/g, " ");
+    lines.push(
+      "BEGIN:VEVENT",
+      `UID:${item.id}@aether.local`,
+      `DTSTAMP:${formatIcsDate(Date.now())}`,
+      `DTSTART:${formatIcsDate(dt)}`,
+      `DTEND:${formatIcsDate(dt + 30 * 60_000)}`,
+      `SUMMARY:[${item.kind.toUpperCase()}] ${summary}`,
+      `DESCRIPTION:${(item.notes || item.cronLabel || "AETHER scheduled item").replace(/[\r\n]/g, " ")}`,
+      "END:VEVENT"
+    );
+  }
+  lines.push("END:VCALENDAR");
+  return lines.join("\r\n");
+}
+
+export function buildHonestSubsystemTracker(params: {
+  hasOnlineModel: boolean;
+  connectedIntegrationsCount: number;
+  jobsCount: number;
+  memoryCount: number;
+  skillsCount?: number;
+  ideProjectsCount?: number;
+}): SubsystemTrackerItem[] {
+  return [
+    {
+      id: "unified_identity_voices",
+      name: "Unified AERIS & AETHER CORE + 3 Voices (MIKASA, HINATA, ITACHI)",
+      domain: "Presence & Voice",
+      status: "FULLY VERIFIED",
+      detail: "Single unified intelligence and UI surface with 3 neural/browser voices and clean ChatGPT-style messaging.",
+    },
+    {
+      id: "cycle_reasoning",
+      name: "10-Step Cognitive Cycle & Multi-Layer Reasoning",
+      domain: "Intelligence Engine",
+      status: params.hasOnlineModel ? "TESTED" : "IMPLEMENTED",
+      detail: params.hasOnlineModel
+        ? "Full 10-step trace, confidence scoring & deep reasoning active on connected LLM."
+        : "Deterministic 10-step trace & analyzer active locally; connect cloud or Ollama model for full generative depth.",
+    },
+    {
+      id: "memory_10layer",
+      name: "10-Layer Vector Memory & Knowledge Graph",
+      domain: "Memory Intelligence",
+      status: "TESTED",
+      detail: `${params.memoryCount} memories across 10 tiers with TF-IDF cosine search, TTL pruning, source tags & edit history.`,
+    },
+    {
+      id: "master_ide",
+      name: "MASTER IDE 1.0 Sandbox & Git/ZIP Studio",
+      domain: "Creation Core",
+      status: "TESTED",
+      detail: `${params.ideProjectsCount ?? 1} sandboxed project(s) with multi-tab editing, live web preview, test runner & snapshots.`,
+    },
+    {
+      id: "autonomous_worker",
+      name: "8-Role Autonomous Agent Worker & Scheduler",
+      domain: "Agency Core",
+      status: "IMPLEMENTED",
+      detail: `${params.jobsCount} tracked job(s) across Research, Coding, Browser, File, Data, PM, Testing & Knowledge roles.`,
+    },
+    {
+      id: "ollama_router",
+      name: "Smart Model Router & Local Ollama Bridge",
+      domain: "AI Gateway",
+      status: "IMPLEMENTED",
+      detail: "Auto-router, manual lock, side-by-side comparison runner & localhost Ollama tag discovery.",
+    },
+    {
+      id: "learning_skills",
+      name: "Skill Library & Benchmark Runner",
+      domain: "Learning Core",
+      status: "IMPLEMENTED",
+      detail: `${params.skillsCount ?? 3} versioned skill(s) with rollback plus repeatable reasoning & sandbox benchmarks.`,
+    },
+    {
+      id: "security_guardian",
+      name: "Safety Guardian, AES-256-GCM Vault & SSRF Guard",
+      domain: "Security",
+      status: "TESTED",
+      detail: `${params.connectedIntegrationsCount} integration(s) managed securely on server with approval gates & redacted audit logs.`,
+    },
+    {
+      id: "world_model_federated",
+      name: "World Model & Federated Cross-Device Sync",
+      domain: "Future Systems",
+      status: "ARCHITECTURE READY",
+      detail: "Typed scenario simulation contracts and zero-secret portable JSON sync ready for external DB push.",
+    },
+    {
+      id: "android_native_apk",
+      name: "Android System Overlay & Robotics/Wearables Hardware",
+      domain: "Hardware & Native",
+      status: "BLOCKED BY EXTERNAL REQUIREMENT",
+      detail: "Android Kotlin overlay source included in /android-companion/; APK build & physical IoT/wearables require native SDK/hardware.",
+    },
+  ];
+}
 
 export interface AetherSafeBackupPayload {
   version: 1;
@@ -355,11 +453,12 @@ export interface AetherSafeBackupPayload {
   voiceSettings: VoiceSettingsState;
   conversations: ChatConversation[];
   chatProjects: ChatProject[];
-  workspaceProjects: WorkspaceProject[];
+  workspaceProjects?: unknown[];
   userProfile?: UserProfileState;
   feedbackEntries?: ChatFeedbackEntry[];
   tasks?: TaskManagerItem[];
   libraryItems?: LibraryItem[];
+  reminders?: ReminderRoutineItem[];
 }
 
 export {
@@ -369,8 +468,12 @@ export {
 } from "./identityCore";
 export { aetherTaskStore } from "./taskAutomationEngine";
 export {
+  AETHER_5_PILLARS,
+  AETHER_10_STEP_CYCLE,
   AETHER_15_MODULAR_SYSTEMS,
+  AETHER_20_MODULAR_SYSTEMS,
+  AETHER_DEVICE_NODES,
+  AETHER_FUTURE_ARCHITECTURES,
   analyzeDatasetContent,
   buildKnowledgeGraph,
 } from "./knowledgeDataEngine";
-

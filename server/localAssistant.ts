@@ -154,31 +154,18 @@ function tryUnitConversion(input: string): string | null {
   return `\`${val} ${f}\` = **${Number(out.toFixed(4))} ${t}**`;
 }
 
-export function generateBuiltinResponse(
+export function tryDeterministicLocalUtility(
   rawPrompt: string,
   webResults?: WebSearchResult[]
-): string {
+): { content: string; kind: "web" | "utility" | "greeting" } | null {
   const prompt = rawPrompt.trim();
   const lower = prompt.toLowerCase();
 
-  // 1. Live web search synthesis when web results are available
-  if (webResults && webResults.length > 0) {
-    const lines = webResults.slice(0, 5).map(
-      (r, idx) =>
-        `${idx + 1}. **[${r.title}](${r.url})**\n   ${r.snippet}`
-    );
-    return [
-      `Here are the relevant results I found for **${prompt}**:`,
-      "",
-      ...lines,
-    ].join("\n");
-  }
-
-  // 2. Unit conversion
+  // 1. Unit conversion
   const conv = tryUnitConversion(prompt);
-  if (conv) return conv;
+  if (conv) return { kind: "utility", content: conv };
 
-  // 3. Mathematical calculation
+  // 2. Mathematical calculation
   const mathCandidate = prompt
     .replace(/^(?:what is|calculate|compute|solve|eval)\s+/i, "")
     .replace(/\?+$/, "")
@@ -186,22 +173,41 @@ export function generateBuiltinResponse(
   if (/[0-9]/.test(mathCandidate) && /[+\-*/^%()]/.test(mathCandidate)) {
     const result = evaluateMathExpression(mathCandidate);
     if (result !== null) {
-      return `\`${mathCandidate}\` = **${result}**`;
+      return { kind: "utility", content: `\`${mathCandidate}\` = **${result}**` };
     }
+  }
+
+  // 3. Live web search synthesis when web results are available
+  if (webResults && webResults.length > 0) {
+    const lines = webResults.slice(0, 5).map(
+      (r, idx) =>
+        `${idx + 1}. **[${r.title}](${r.url})**\n   ${r.snippet}`
+    );
+    return {
+      kind: "web",
+      content: [
+        `Here are live web search results for **${prompt}**:`,
+        "",
+        ...lines,
+      ].join("\n"),
+    };
   }
 
   // 4. Date / Time
   if (/\b(date|time|today|day of week|current year)\b/i.test(lower) && prompt.length < 70) {
     const now = new Date();
-    return [
-      `**Date:** ${now.toLocaleDateString("en-US", {
-        weekday: "long",
-        year: "numeric",
-        month: "long",
-        day: "numeric",
-      })}`,
-      `**UTC Time:** ${now.toUTCString()}`,
-    ].join("\n");
+    return {
+      kind: "utility",
+      content: [
+        `**Date:** ${now.toLocaleDateString("en-US", {
+          weekday: "long",
+          year: "numeric",
+          month: "long",
+          day: "numeric",
+        })}`,
+        `**UTC Time:** ${now.toUTCString()}`,
+      ].join("\n"),
+    };
   }
 
   // 5. Text summarization / formatting request
@@ -212,32 +218,52 @@ export function generateBuiltinResponse(
     if (lower.startsWith("format json")) {
       try {
         const parsed = JSON.parse(body);
-        return "```json\n" + JSON.stringify(parsed, null, 2) + "\n```";
+        return {
+          kind: "utility",
+          content: "```json\n" + JSON.stringify(parsed, null, 2) + "\n```",
+        };
       } catch (err) {
-        return `Invalid JSON input: ${err instanceof Error ? err.message : "parse error"}`;
+        return {
+          kind: "utility",
+          content: `Invalid JSON input: ${err instanceof Error ? err.message : "parse error"}`,
+        };
       }
     }
     if (lower.startsWith("word count")) {
       const words = body ? body.split(/\s+/).length : 0;
-      return `${words} words · ${body.length} characters · ${body.split(/\n+/).length} line(s).`;
+      return {
+        kind: "utility",
+        content: `${words} words · ${body.length} characters · ${body.split(/\n+/).length} line(s).`,
+      };
     }
     const sentences = body
       .split(/(?<=[.!?])\s+/)
       .map((s) => s.trim())
       .filter(Boolean);
     if (sentences.length > 0) {
-      return sentences.slice(0, 5).map((s) => `- ${s}`).join("\n");
+      return {
+        kind: "utility",
+        content: sentences.slice(0, 5).map((s) => `- ${s}`).join("\n"),
+      };
     }
   }
 
-  // 6. Greeting
-  if (/^(hi|hello|hey|who are you|what can you do)\b/i.test(lower)) {
-    return "Hello! I'm AETHER. How can I help you today?";
+  // 6. Simple greeting
+  if (/^(hi|hello|hey|who are you|what can you do)[!.\s]*$/i.test(lower)) {
+    return {
+      kind: "greeting",
+      content: "Hello! I'm AETHER. How can I help you today?",
+    };
   }
 
-  // 7. General Fallback
-  return `I'm currently unable to reach an online language model for *"${prompt.slice(
-    0,
-    140
-  )}"*, so full generative reasoning isn't available right now. You can still run calculations, unit conversions, JSON formatting, or connect an AI provider in Integrations.`;
+  return null;
+}
+
+export function generateBuiltinResponse(
+  rawPrompt: string,
+  webResults?: WebSearchResult[]
+): string {
+  const utility = tryDeterministicLocalUtility(rawPrompt, webResults);
+  if (utility) return utility.content;
+  return "No online AI model provider is connected yet. Local utilities available right now: calculations, unit conversions, JSON formatting, word count, and live web search.";
 }

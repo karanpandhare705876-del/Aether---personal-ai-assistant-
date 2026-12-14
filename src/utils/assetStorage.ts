@@ -1,7 +1,7 @@
 import { LibraryItem } from "../types/aether";
 
 const DB_NAME = "aether-library-db";
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const STORE_NAME = "library_items";
 const FALLBACK_KEY = "aether-library-fallback-v1";
 
