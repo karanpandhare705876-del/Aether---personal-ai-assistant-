@@ -1,0 +1,6 @@
+{
+  "name": "AETHER – Personal AI Assistant",
+  "description": "Advanced personal AI assistant with interactive AI Core and Hologram visuals, fast web-grounded Gemini chat, multimodal input, and an autonomous AI Code Studio.",
+  "requestFramePermissions": ["camera", "microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
